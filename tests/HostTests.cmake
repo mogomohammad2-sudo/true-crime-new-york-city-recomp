@@ -24,6 +24,13 @@ if(BUILD_TESTING)
     target_include_directories(tcnyc_guest_format_test PRIVATE "${TCNYC_REPO}/sdk/runtime")
     add_test(NAME guest_format COMMAND tcnyc_guest_format_test)
 
+    add_executable(tcnyc_target_lifetime_test "${TCNYC_REPO}/tests/target_lifetime.cpp"
+        "${TCNYC_REPO}/sdk/runtime/gpu/texture.cpp"
+        "${TCNYC_REPO}/sdk/runtime/kernel/memory.cpp"
+        "${TCNYC_REPO}/sdk/runtime/core/log.cpp")
+    target_include_directories(tcnyc_target_lifetime_test PRIVATE "${TCNYC_REPO}/sdk/runtime")
+    add_test(NAME target_lifetime COMMAND tcnyc_target_lifetime_test)
+
     add_executable(tcnyc_crash_log_test "${TCNYC_REPO}/tests/crash_log.cpp")
     target_include_directories(tcnyc_crash_log_test PRIVATE "${TCNYC_REPO}/sdk/runtime")
     add_test(NAME crash_log COMMAND tcnyc_crash_log_test)

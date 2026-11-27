@@ -31,6 +31,7 @@
 #include "core/log.h"
 #include "gpu/backend.h"
 #include "gpu/simple_dirty.h"
+#include "gpu/target_lifetime.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
 
@@ -47,7 +48,7 @@ constexpr uint32_t kHeaderRing = 4u << 20;  // guest memory for header copies; a
 
 enum class WaitFor : uint8_t { ReadBack, Resource, Fence, Flush, Copy, Frame, Count };
 
-enum class Op : uint8_t { State, Draw, Clear, Copy, Present, Sync, RecordLate, Flush, Gamma, ClearReport, GetReport };
+enum class Op : uint8_t { State, Draw, Clear, Copy, Present, Sync, RecordLate, Flush, Gamma, ClearReport, GetReport, Invalidate };
 
 struct Cmd {
     Op op;
@@ -290,6 +291,16 @@ public:
     }
 
     void WaitPresent() override { Wait(last_present_, WaitFor::Frame, nullptr); }
+
+    void InvalidateMemory(uint32_t va, uint32_t size) override {
+        if (!va || !size) return;
+        Cmd c{Op::Invalidate};
+        c.a = va;
+        c.b = size;
+        cur_->cmds.push_back(c);
+        std::erase_if(written_, [&](uint32_t addr) { return GuestRangesOverlap(addr, 0, va, size); });
+        if (cur_->cmds.size() >= kBatchCommands) Submit();
+    }
 
     void Sync(uint32_t data, uint32_t) override { ReadBack(data, false); }
 
@@ -625,6 +636,7 @@ private:
             case Op::Gamma: inner_->SetGamma(data); break;
             case Op::ClearReport: inner_->ClearReport(); break;
             case Op::GetReport: inner_->GetReport(c.a); break;
+            case Op::Invalidate: inner_->InvalidateMemory(c.a, c.b); break;
         }
     }
 

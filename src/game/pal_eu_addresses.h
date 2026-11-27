@@ -208,6 +208,11 @@ constexpr uint32_t TC_ADDR(uint32_t usa) {
         case 0x002E3504u: return 0x002E3BC4u;
         case 0x002E4110u: return 0x002E47D0u;
         case 0x003A7860u: return 0x003A8030u;
+        case 0x0025A62Bu: return 0x0025AC5Bu;  // sub_000C3750 return in sub_0025A540
+        case 0x00373564u: return 0x00373D34u;  // CompressedFightingStyles count
+        case 0x00373568u: return 0x00373D38u;  // CompressedFightingStyles translationTable
+        case 0x00373574u: return 0x00373D44u;  // CompressedWeapons count
+        case 0x00373578u: return 0x00373D48u;  // CompressedWeapons translationTable
         default: return usa;
     }
 }
@@ -576,3 +581,7 @@ constexpr uint32_t TC_ADDR(uint32_t usa) {
 #define __imp__sub_002440F0 __imp__sub_002446D0
 #define sub_000606F0 sub_00060770
 #define __imp__sub_000606F0 __imp__sub_00060770
+#define sub_000C3750 sub_000C3B10
+#define __imp__sub_000C3750 __imp__sub_000C3B10
+#define sub_000BB930 sub_000BBD20
+#define __imp__sub_000BB930 __imp__sub_000BBD20

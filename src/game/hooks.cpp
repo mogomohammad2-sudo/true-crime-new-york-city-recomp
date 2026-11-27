@@ -9,8 +9,10 @@
 #include <cstring>
 
 #include "core/log.h"
+#include "gpu/texture.h"
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
+#include "xdk/d3d8.h"
 #include "xdk/hle.h"
 
 // 0x26381D: XAPI helper (HANDLE file), stdcall. References the file object,
@@ -144,6 +146,110 @@ X86_FUNC(sub_00258EB0) {
         X86_MEM32(data + kHiddenKey + 4) == 0x10000 &&
         X86_MEM32(data + kHiddenKey + 8) == uint32_t(-64))
         X86_MEM32(data + kHiddenKey + 8) = uint32_t(-65);
+
+    // Clear the baked "FS" / "1" / "2" placeholder bitmaps inside the three 104x60
+    // LIN_A8R8G8B8 HUD slot buffers so an unrendered slot stays transparent.
+    constexpr uint32_t kPlaceholderHdrs[] = {0x15BE0u, 0x1CE60u, 0x240E0u};
+    constexpr uint32_t kLinA8R8G8B8 = 0x12u, kSlotW = 104u, kSlotH = 60u, kSlotBytes = 26880u;
+    for (uint32_t hdr_off : kPlaceholderHdrs) {
+        if (uint64_t(data) + hdr_off + 32 > 0x100000000ull ||
+            !mem::IsCommitted(data + hdr_off) || !mem::IsCommitted(data + hdr_off + 31u))
+            continue;
+        if (X86_MEM32(data + hdr_off) != kLinA8R8G8B8 ||
+            X86_MEM16(data + hdr_off + 4u) != kSlotW ||
+            X86_MEM16(data + hdr_off + 6u) != kSlotH ||
+            X86_MEM32(data + hdr_off + 24u) != kSlotBytes)
+            continue;
+        const uint32_t px_rel = X86_MEM32(data + hdr_off + 12u);
+        if (px_rel < 36u || px_rel > 0x200u) continue;
+        const uint64_t px64 = uint64_t(data) + hdr_off + px_rel;
+        if (px64 + kSlotBytes > 0x100000000ull) continue;
+        const uint32_t px = uint32_t(px64);
+        if (mem::IsCommitted(px) && mem::IsCommitted(px + kSlotBytes - 1u))
+            std::memset(base + px, 0, kSlotBytes);
+    }
+}
+
+namespace {
+
+thread_local bool g_compressed_icon_rendered = false;
+
+void ZeroGuestSurfaceIfNonZero(uint8_t *base, uint32_t dst_tex, uint32_t &out_va, uint32_t &out_bytes) {
+    out_va = 0;
+    out_bytes = 0;
+    if (!dst_tex || uint64_t(dst_tex) + 4u > 0x100000000ull || !mem::IsCommitted(dst_tex + 4u)) return;
+    gpu::TextureDesc td{};
+    if (!gpu::Describe(dst_tex + 4u, td)) return;
+    const uint64_t bytes = gpu::LevelSize(td, 0);
+    if (!td.data || bytes == 0 || bytes > 65536u ||
+        uint64_t(td.data) + bytes > 0x100000000ull ||
+        !mem::IsCommitted(td.data) || !mem::IsCommitted(td.data + uint32_t(bytes) - 1u))
+        return;
+    out_va = td.data;
+    out_bytes = uint32_t(bytes);
+    const uint8_t *p = base + td.data;
+    bool nonzero = false;
+    for (uint32_t i = 0; i < out_bytes; ++i) {
+        if (p[i] != 0) {
+            nonzero = true;
+            break;
+        }
+    }
+    if (nonzero) {
+        std::memset(base + td.data, 0, out_bytes);
+        gpu::MarkDirty(dst_tex + 4u);
+    }
+}
+
+}  // namespace
+
+// 0xBB930: renders one compressed HUD/menu icon into its 104x60 slot target.
+X86_EXTERN_FUNC(__imp__sub_000BB930);
+X86_FUNC(sub_000BB930) {
+    g_compressed_icon_rendered = true;
+    __imp__sub_000BB930(ctx, base);
+}
+
+// 0xC3750(kind, pickup_id, dst_tex): cdecl compressed icon dispatcher.
+// Zeroes baked placeholder pixels before the first render, reverts premature
+// slot caching if CompressedIcons.tag has not finished loading yet, and drops
+// any stale GPU target when a pickup ID is not in the translation table.
+X86_EXTERN_FUNC(__imp__sub_000C3750);
+X86_FUNC(sub_000C3750) {
+    const uint32_t ret_addr = X86_MEM32(ctx.esp);
+    const uint32_t kind = X86_MEM32(ctx.esp + 4u);
+    const uint32_t pickup_id = X86_MEM32(ctx.esp + 8u);
+    const uint32_t dst_tex = X86_MEM32(ctx.esp + 12u);
+
+    uint32_t surf_va = 0, surf_bytes = 0;
+    ZeroGuestSurfaceIfNonZero(base, dst_tex, surf_va, surf_bytes);
+
+    bool table_ready = true;
+    if (kind == 1u) {
+        const uint32_t count = X86_MEM32(TC_ADDR(0x00373574u));
+        const uint32_t table = X86_MEM32(TC_ADDR(0x00373578u));
+        table_ready = int32_t(count) > 0 && table != 0u;
+    } else if (kind == 2u) {
+        const uint32_t count = X86_MEM32(TC_ADDR(0x00373564u));
+        const uint32_t table = X86_MEM32(TC_ADDR(0x00373568u));
+        table_ready = int32_t(count) > 0 && table != 0u;
+    }
+
+    if (!table_ready) {
+        if (ret_addr == TC_ADDR(0x0025A62Bu) && ctx.ebp != 0u &&
+            mem::IsCommitted(ctx.ebp) && X86_MEM32(ctx.ebp) == pickup_id)
+            X86_MEM32(ctx.ebp) = 0xFFFFFFFFu;
+        if (surf_va && surf_bytes) d3d::InvalidateTargetMemory(surf_va, surf_bytes);
+        ctx.esp += 4u;
+        return;
+    }
+
+    g_compressed_icon_rendered = false;
+    __imp__sub_000C3750(ctx, base);
+    if (!g_compressed_icon_rendered) {
+        if (surf_va && surf_bytes) d3d::InvalidateTargetMemory(surf_va, surf_bytes);
+        LOG_FIRST(8, "tcnyc: unmapped compressed icon kind=%u pickup=%u", kind, pickup_id);
+    }
 }
 
 // 0x13C8F0 is the effect slot activation virtual method. After it runs, an

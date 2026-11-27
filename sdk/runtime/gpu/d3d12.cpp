@@ -72,6 +72,7 @@
 #include "gpu/taa.h"
 #include "gpu/ext.h"
 #include "gpu/shaders.h"
+#include "gpu/target_lifetime.h"
 #include "gpu/texture.h"
 #include "gpu/texturedumper.h"
 #include "gpu/vertex.h"
@@ -274,14 +275,6 @@ float DlssAxisSign(const char* name, float fallback) {
 
 constexpr int kFrames = 3;
 constexpr uint64_t kStaleFrames = 8;  // frames a target may go unused and still be read back
-// Small targets are cheap and often cached UI slots. The HUD samples its icon
-// target only when that HUD layer redraws, so the readback window is too short
-// to keep it across weapon/menu changes: it would be swept and the game would
-// fall back to the static FS texture sitting in guest memory. Keep them longer;
-// large scene targets still use the short window.
-constexpr uint64_t kSmallTargetFrames = 3600;
-constexpr uint64_t kSmallTargetPixels = 128 * 128;
-constexpr size_t kMaxIdleSmallTargets = 64;  // small targets kept while unused, oldest released first
 constexpr uint64_t kUploadSize = 64ull << 20;
 // a draw starting with less than this left in the frame's ring waits for the GPU and starts the ring over
 constexpr uint64_t kUploadReserve = 8ull << 20;
@@ -897,7 +890,7 @@ bool LatchCpuWrite(Target& t) {
     uint64_t e = DirtyEpoch(t.data);
     if (e <= t.epoch) return false;
     t.epoch = e;
-    uint64_t sig = MemSig(t.data, t.bytes);
+    uint64_t sig = (t.bytes && mem::IsCommitted(t.data)) ? MemSig(t.data, t.bytes) : t.sig;
     if (sig == t.sig && !Changed(t)) return false;
     t.sig = sig;
     return true;
@@ -1021,12 +1014,6 @@ struct DrawBinds {
     uint32_t samplers = UINT32_MAX;
 };
 
-// the last targets EnsureTarget and FindTarget marked used, so target_used_ is written once a frame each
-struct UsedTarget {
-    uint32_t data = 0;
-    uint64_t frame = UINT64_MAX;
-};
-
 // a draw's shaders: what they are made from, their cache keys, the hashes Compile returned and the compiled blobs
 struct DrawShaders {
     bool prog = false;  // a vertex program, else the fixed function pipeline
@@ -1058,6 +1045,7 @@ public:
     void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) override;
     void Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t src_rects, uint32_t dst_points) override;
     void Present(const Surface& front) override;
+    void InvalidateMemory(uint32_t va, uint32_t size) override;
     void WaitGpuFrame(uint64_t n) override;
     void Sync(uint32_t data, uint32_t size) override;
     void SyncLate(uint32_t data) override;
@@ -1282,7 +1270,6 @@ private:
     uint32_t EnsureStageSamplers(const State& s, const DrawTextures& stages, bool clamp);
     void SetViewportScissor(const State& s, uint32_t gw, uint32_t gh, float squeeze);
     void SetBlendFactorStencilRef(const State& s);
-    void UpdateTargetUsed(uint32_t data);
     void DrawGeometry(const Assembled& a);
     // deferred scene display list, active only with TCNYC_DEFER_SCENE=1
     ID3D12GraphicsCommandList* Cmd() const { return bundle_ ? bundle_ : cl_; }
@@ -1436,7 +1423,8 @@ private:
         return ShadowSized(data, shadow_match) ? float(shadow_px_) : scale_;
     }
     uint64_t SizedTargetKey(uint32_t data, bool depth, uint32_t gw, uint32_t gh, bool shadow_match = false) const;
-    bool TargetStale(uint32_t data) const;
+    Target* FindTargetByData(uint32_t data, bool depth);
+    bool TargetStale(const Target& t) const;
     void ReleaseTarget(std::unordered_map<uint64_t, Target>::iterator it, bool park = false);
     // A guest address the title draws at two sizes in turn (895F4000: 128x32, then 256x256, every
     // frame) used to destroy one GPU texture and create the other on each switch. The replaced
@@ -1689,9 +1677,6 @@ private:
     };
     TargetMemo target_memo_[2];  // [0] colour, [1] depth
     uint64_t targets_epoch_ = 0;  // bumped whenever a target is destroyed
-    std::unordered_map<uint32_t, uint64_t> target_used_;  // target address to the frame it was last used
-    std::array<UsedTarget, 4> recent_used_{};
-    uint32_t recent_used_next_ = 0;
     DrawBinds binds_;
     // TCNYC_DEFER_SCENE=1: main-scene draws are recorded into bundles and replayed at present.
     // Everything stays on the immediate path when the variable is unset.
@@ -2981,18 +2966,28 @@ bool D3D12Backend::CreateTargetView(Target& t) {
 // targets_ key of a surface's colour or depth target
 uint64_t TargetMapKey(uint32_t data, bool depth) { return uint64_t(data) << 1 | (depth ? 1 : 0); }
 
-// a smaller depth surface's console size, above the address bits
+// A non-full-screen surface's console size, above the address bits.
 constexpr int kKeyShadowMatchShift = 33;
 constexpr int kKeyWidthShift = 34;
 constexpr int kKeyHeightShift = 48;
 
-// a smaller depth surface laid on the depth buffer's memory is a target of its own
+// Key every non-full-screen target (both colour and depth) by (data, depth, gw, gh) so another
+// target size at the same guest address keeps its own entry instead of evicting the old one.
 uint64_t D3D12Backend::SizedTargetKey(uint32_t data, bool depth, uint32_t gw, uint32_t gh, bool shadow_match) const {
     uint64_t key = TargetMapKey(data, depth);
     if (depth && shadow_match && shadow_px_) key |= uint64_t(1) << kKeyShadowMatchShift;
-    bool small_depth = depth && (gw != guest_w_ || gh != guest_h_);
-    if (!small_depth) return key;
-    return key | uint64_t(gw) << kKeyWidthShift | uint64_t(gh) << kKeyHeightShift;
+    const bool non_full = gw != guest_w_ || gh != guest_h_;
+    if (!non_full) return key;
+    return key | uint64_t(gw & 0x3FFFu) << kKeyWidthShift | uint64_t(gh & 0x3FFFu) << kKeyHeightShift;
+}
+
+Target* D3D12Backend::FindTargetByData(uint32_t data, bool depth) {
+    Target* best = nullptr;
+    for (auto& [key, t] : targets_) {
+        if (t.data != data || t.depth != depth) continue;
+        if (!best || t.last_use > best->last_use) best = &t;
+    }
+    return best;
 }
 
 // alt: the extension's bits of the key
@@ -3016,7 +3011,7 @@ Target* D3D12Backend::FindTarget(const Surface& s, bool depth) {
     if (ext_ && !ext_->TargetKey(s, depth, alt)) return nullptr;
     TargetSlot slot = FindTargetSlot(s, depth, alt);
     if (!slot.sized) return nullptr;
-    UpdateTargetUsed(slot.data);
+    slot.it->second.last_use = frame_;
     return &slot.it->second;
 }
 
@@ -3035,7 +3030,7 @@ Target* D3D12Backend::EnsureTarget(const Surface& s, bool depth, bool shadow_mat
         if (t->want_samples == msaa_ && t->want_scale == WantScale(data, depth, shadow_match) &&
             t->want_stretch == stretch_) {
             // the idle sweep must see this target as used this frame, or it may release it while bound
-            UpdateTargetUsed(data);
+            t->last_use = frame_;
             ++g_perf.target_hits;
             return t;
         }
@@ -3045,9 +3040,10 @@ Target* D3D12Backend::EnsureTarget(const Surface& s, bool depth, bool shadow_mat
     if (ext_ && !ext_->TargetKey(s, depth, alt)) return nullptr;
     ++g_perf.target_misses;
     TargetSlot slot = FindTargetSlot(s, depth, alt, shadow_match);
-    UpdateTargetUsed(slot.data);
     if (slot.sized) {
         Target& t = slot.it->second;
+        t.last_use = frame_;
+        if (s.format) t.guest_format = SurfaceFormatByte(s.format);
         // Targets that are only sampled keep their contents across a settings change; one that is
         // drawn into again is rebuilt when its MSAA/scale no longer match.
         if (t.want_samples == msaa_ && t.want_scale == WantScale(slot.data, depth, shadow_match) &&
@@ -3081,26 +3077,22 @@ Target* D3D12Backend::EnsureTarget(const Surface& s, bool depth, bool shadow_mat
         if (!CreateTargetView(t)) return nullptr;
     }
     t.data = slot.data;
-    t.guest_format = s.format;
-    t.bytes = GuestPitch(slot.gw) * slot.gh;
-    if (depth) {
-        // D16/D24 depth surfaces are not four bytes per texel; the signature must not run past them
-        const uint32_t bpp = std::max<uint32_t>(1, Format(s.format).bits / 8);
+    TextureDesc sd;
+    if (DescribeSurface(s, sd)) {
+        t.guest_format = sd.format;
+        t.bytes = uint32_t(std::min<uint64_t>(LevelSize(sd, 0), UINT32_MAX));
+    } else {
+        const uint32_t fmt_byte = SurfaceFormatByte(s.format);
+        t.guest_format = fmt_byte;
+        const uint32_t bpp = std::max<uint32_t>(1u, Format(fmt_byte).bits / 8);
         t.bytes = ((slot.gw * bpp + 63) & ~63u) * slot.gh;
     }
+    t.last_use = frame_;
     t.epoch = DirtyEpoch(slot.data);
-    t.sig = MemSig(slot.data, t.bytes);
+    t.sig = (t.bytes && mem::IsCommitted(slot.data)) ? MemSig(slot.data, t.bytes) : 0;
     auto& ref = targets_[slot.key] = std::move(t);
     memo = {slot.data, s.header, s.format, s.size, depth, shadow_match, &ref, targets_epoch_, true};
     return &ref;
-}
-
-void D3D12Backend::UpdateTargetUsed(uint32_t data) {
-    for (const UsedTarget& u : recent_used_) {
-        if (u.data == data && u.frame == frame_) return;
-    }
-    target_used_[data] = frame_;
-    recent_used_[recent_used_next_++ % recent_used_.size()] = {data, frame_};
 }
 
 bool D3D12Backend::DepthMatchesShadowRt(const State& s, const Target* rt) const {
@@ -5259,17 +5251,25 @@ ID3D12Resource* D3D12Backend::BindTexture(const State& s, int stage, DrawTexture
     bool box = true;
     if (ext_) ext_->Sample(d.data, fi.depth, stage, alt, stages.k[stage], box);
     auto tit = targets_.find(SizedTargetKey(d.data, fi.depth, d.width, d.height) | alt);
-    // A small target kept while unused may have had its memory reused for an ordinary texture of
-    // the same size: one of another texel size is not the target any more. Only the size is
-    // compared: the title samples its targets through other formats of the same size (a full
-    // format match made the intro cutscene flash white).
-    const bool reused = tit != targets_.end() && tit->second.guest_format != ~0u &&
-                        Format(d.format).bits != Format(tit->second.guest_format).bits && TargetStale(d.data);
-    if (tit != targets_.end() && !reused && !d.cube && d.depth == 1 && !fi.compressed) {
-        // A target sampled here but not drawn into this frame must stay live: the sweep only
-        // retires targets unused for kStaleFrames, and the submitted frame may still read it.
-        UpdateTargetUsed(d.data);
-        return BindTargetTexture(s, stage, d, tit->second, box, stages);
+    if (tit != targets_.end() && !d.cube && d.depth == 1 && !fi.compressed && tit->second.gw == d.width &&
+        tit->second.gh == d.height) {
+        Target& target = tit->second;
+        const bool stale = TargetStale(target);
+        const bool committed = mem::IsCommitted(target.data);
+        uint64_t current_sig = target.sig;
+        if (stale && committed && !target.depth && target.bytes > 0 && target.bytes <= kTargetSigWholeMax) {
+            current_sig = MemSig(target.data, target.bytes);
+        }
+        const bool rejected = stale && (!committed || ShouldRejectStaleSampledTarget(
+                                                          stale, target.depth, d.format, target.guest_format,
+                                                          target.bytes, target.sig, current_sig));
+        if (!rejected) {
+            // A target sampled here but not drawn into this frame must stay live: the sweep only
+            // retires targets unused for kStaleFrames, and the submitted frame may still read it.
+            target.last_use = frame_;
+            return BindTargetTexture(s, stage, d, target, box, stages);
+        }
+        if (&target != draw_rt_ && &target != draw_ds_) ReleaseTarget(tit);
     }
     return BindGuestTexture(s, stage, d, fi, stages);
 }
@@ -10480,11 +10480,9 @@ D3D12Backend::CopySource D3D12Backend::PrepareCopySource(Target& t, const Shrink
     return out;
 }
 
-// long unused: the title freed it and other data is at this address now
-bool D3D12Backend::TargetStale(uint32_t data) const {
-    auto it = target_used_.find(data);
-    uint64_t used = it == target_used_.end() ? 0 : it->second;
-    return frame_ - used > kStaleFrames;
+// long unused: outside the immediate read-back window
+bool D3D12Backend::TargetStale(const Target& t) const {
+    return frame_ > t.last_use && frame_ - t.last_use > kStaleFrames;
 }
 
 // long sessions create render targets at new guest addresses; keep only the live set
@@ -10492,22 +10490,33 @@ void D3D12Backend::SweepTargets() {
     DropSpareTargets(false);
     for (auto it = targets_.begin(); it != targets_.end();) {
         const Target& t = it->second;
-        auto used_it = target_used_.find(t.data);
-        const uint64_t used = used_it == target_used_.end() ? 0 : used_it->second;
-        const uint64_t keep = uint64_t(t.gw) * t.gh <= kSmallTargetPixels ? kSmallTargetFrames : kStaleFrames;
-        if (frame_ - used > keep) {
+        const bool stale = TargetStale(t);
+        if (!IsSmallTarget(t.gw, t.gh)) {
+            if (stale) ReleaseTarget(it++);
+            else ++it;
+            continue;
+        }
+        if (!stale) {
+            ++it;
+            continue;
+        }
+        const bool committed = mem::IsCommitted(t.data);
+        uint64_t current_sig = t.sig;
+        if (committed && !t.depth && t.bytes > 0 && t.bytes <= kTargetSigWholeMax) {
+            current_sig = MemSig(t.data, t.bytes);
+        }
+        if (ShouldEvictIdleSmallTarget(t.depth, committed, t.bytes, t.sig, current_sig)) {
             ReleaseTarget(it++);
         } else {
             ++it;
         }
     }
-    // the small ones kept while unused are capped: the oldest go first
+    // Small idle targets stay live until their guest memory is freed or reused, subject to a
+    // safety cap well below the descriptor heap limit.
     std::vector<std::pair<uint64_t, uint64_t>> idle;  // last use, map key
     for (const auto& [key, t] : targets_) {
-        if (uint64_t(t.gw) * t.gh > kSmallTargetPixels) continue;
-        auto used_it = target_used_.find(t.data);
-        const uint64_t used = used_it == target_used_.end() ? 0 : used_it->second;
-        if (frame_ - used > kStaleFrames) idle.emplace_back(used, key);
+        if (!IsSmallTarget(t.gw, t.gh) || !TargetStale(t)) continue;
+        idle.emplace_back(t.last_use, key);
     }
     if (idle.size() > kMaxIdleSmallTargets) {
         std::ranges::sort(idle);
@@ -10530,28 +10539,37 @@ void D3D12Backend::SweepTargets() {
         if (it->second.down) CurrentFrame().garbage.push_back(it->second.down);
         it = late_.erase(it);
     }
-    // The use map is keyed by guest address and otherwise keeps every address
-    // the title has ever rendered to. It has to outlive the small-target window
-    // above or those targets would look unused at the next sweep.
-    for (auto it = target_used_.begin(); it != target_used_.end();) {
-        if (frame_ > it->second && frame_ - it->second > kSmallTargetFrames)
-            it = target_used_.erase(it);
-        else
+}
+
+void D3D12Backend::InvalidateMemory(uint32_t va, uint32_t size) {
+    for (auto it = targets_.begin(); it != targets_.end();) {
+        if (GuestRangesOverlap(it->second.data, it->second.bytes, va, size)) {
+            ReleaseTarget(it++, false);
+        } else {
             ++it;
+        }
     }
+    std::erase_if(spare_targets_, [&](SpareTarget& sp) {
+        if (!GuestRangesOverlap(sp.t.data, sp.t.bytes, va, size)) return false;
+        (sp.t.depth ? CurrentFrame().dsv_garbage : CurrentFrame().rtv_garbage).push_back(sp.t.view);
+        CurrentFrame().garbage.push_back(sp.t.res);
+        if (sp.t.resolved) CurrentFrame().garbage.push_back(sp.t.resolved);
+        if (sp.t.fb) CurrentFrame().garbage.push_back(sp.t.fb);
+        return true;
+    });
 }
 
 // the CPU reads a surface the GPU drew: bring the pixels back
 void D3D12Backend::Sync(uint32_t data, uint32_t) {
-    auto it = targets_.find(TargetMapKey(data, false));
-    if (it == targets_.end() || !it->second.drawn || TargetStale(data)) return;
+    Target* found = FindTargetByData(data, false);
+    if (!found || !found->drawn || TargetStale(*found)) return;
     PerfScope perf_sync{g_perf.sync};
     g_perf.syncs++;
     if (diag::Perf()) {
-        LOG_FIRST(16, "perf: read-back of %08X (%ux%u guest, %ux%u host)", data, it->second.gw, it->second.gh,
-                  it->second.w, it->second.h);
+        LOG_FIRST(16, "perf: read-back of %08X (%ux%u guest, %ux%u host)", data, found->gw, found->gh,
+                  found->w, found->h);
     }
-    Target& t = it->second;
+    Target& t = *found;
     if (DeferredPendingResource(t.res.Get())) DeferredBarrier("read-back of a deferred target");
     // src.down, when there is one, stays alive until ReadBack is done
     CopySource src = PrepareCopySource(t, {});
@@ -10663,9 +10681,9 @@ void D3D12Backend::RecordLateCopy(Late& l, uint32_t slot, ID3D12Resource* src) {
 }
 
 void D3D12Backend::RecordLate(uint32_t data) {
-    auto it = targets_.find(TargetMapKey(data, false));
-    if (it == targets_.end() || TargetStale(data)) return;
-    Target& t = it->second;
+    Target* found = FindTargetByData(data, false);
+    if (!found || TargetStale(*found)) return;
+    Target& t = *found;
     if (DeferredPendingResource(t.res.Get())) DeferredBarrier("late read-back of a deferred target");
     PerfScope perf_sync{g_perf.sync};
     g_perf.lates++;
@@ -10802,25 +10820,24 @@ void D3D12Backend::CapStep(const Surface& rt) {
     // XBE_CAPTURE_EVERY=<n>: also save the current target every n draws, to find the draw that changes it
     static const uint32_t every = [] { const char* v = DevEnv("XBE_CAPTURE_EVERY"); return v ? uint32_t(std::atoi(v)) : 0u; }();
     if (every && d == cap_rt_ && cap_i_ && cap_i_ % every == 0) {
-        auto cur = targets_.find(TargetMapKey(cap_rt_, false));
-        if (cur != targets_.end()) {
+        if (Target* cur = FindTargetByData(cap_rt_, false)) {
             char name[32];
             snprintf(name, sizeof(name), "%04u_%08X_s", cap_i_, cap_rt_);
-            CapSave(cur->second, name);
+            CapSave(*cur, name);
         }
     }
     if (d == cap_rt_) return;
-    auto it = targets_.find(TargetMapKey(cap_rt_, false));
-    if (cap_rt_ && it != targets_.end()) {
-        char name[32];
-        snprintf(name, sizeof(name), "%04u_%08X", cap_i_, cap_rt_);
-        CapSave(it->second, name);
-    }
-    auto z = targets_.find(TargetMapKey(cap_rt_, true));
-    if (cap_rt_ && z != targets_.end()) {
-        char name[32];
-        snprintf(name, sizeof(name), "%04u_%08X_z", cap_i_, cap_rt_);
-        CapSave(z->second, name);
+    if (cap_rt_) {
+        if (Target* it = FindTargetByData(cap_rt_, false)) {
+            char name[32];
+            snprintf(name, sizeof(name), "%04u_%08X", cap_i_, cap_rt_);
+            CapSave(*it, name);
+        }
+        if (Target* z = FindTargetByData(cap_rt_, true)) {
+            char name[32];
+            snprintf(name, sizeof(name), "%04u_%08X_z", cap_i_, cap_rt_);
+            CapSave(*z, name);
+        }
     }
     cap_rt_ = d;
 }

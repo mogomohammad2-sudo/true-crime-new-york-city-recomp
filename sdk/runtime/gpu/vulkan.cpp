@@ -93,6 +93,7 @@
 #include <nvsdk_ngx_helpers_vk.h>
 #endif
 #include "gpu/shaders.h"
+#include "gpu/target_lifetime.h"
 #include "gpu/texture.h"
 #include "gpu/vertex.h"
 #include "kernel/kernel.h"
@@ -392,6 +393,8 @@ struct Target {
     VkImageView resolved_view = VK_NULL_HANDLE;
     VkImageLayout resolved_layout = VK_IMAGE_LAYOUT_UNDEFINED;
     uint8_t bytes = 4;
+    uint32_t mem_bytes = 0;
+    uint64_t sig = 0;
     bool depth = false, swizzled = false, linear = false;
     uint64_t epoch = 0;
     uint64_t epoch_gen = 0;  // DirtyGeneration() when epoch was last read (skips the map lock)
@@ -461,6 +464,31 @@ uint64_t CurrentEpoch(T& t) {
         t.current_epoch = DirtyEpoch(t.data);
     }
     return t.current_epoch;
+}
+
+// a content signature: small surfaces whole, large ones as evenly spaced samples
+uint64_t MemSig(uint32_t data, uint32_t total) {
+    const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(data));
+    if (!p || !total) return 0;
+    constexpr uint32_t kWhole = 65536, kSamples = 64, kSampleBytes = 64;
+    uint64_t sig = Hash(&total, sizeof(total));
+    if (total <= kWhole) return Hash(p, total, sig);
+    for (uint32_t i = 0; i < kSamples; i++)
+        sig = Hash(p + uint64_t(total - kSampleBytes) * i / (kSamples - 1), kSampleBytes, sig);
+    return sig;
+}
+
+inline bool TargetCpuModified(Target& t) {
+    if (!DirtySince(t)) return false;
+    if (!t.depth && t.mem_bytes > 0 && t.mem_bytes <= kTargetSigWholeMax && mem::IsCommitted(t.data)) {
+        const uint64_t cur = MemSig(t.data, t.mem_bytes);
+        if (cur == t.sig) {
+            RecordEpoch(t);
+            return false;
+        }
+        t.sig = cur;
+    }
+    return true;
 }
 
 // A renderer-owned image: the AO prepass depth/distance, the half/full AO factor and the
@@ -878,6 +906,7 @@ public:
                uint32_t stencil) override;    void Draw(const State& s, uint32_t prim, uint32_t start, uint32_t count, const uint8_t* indices) override;
     void Copy(const Surface& src, const Surface& dst, uint32_t count, uint32_t rects, uint32_t points) override;
     void Present(const Surface& front) override;
+    void InvalidateMemory(uint32_t va, uint32_t size) override;
     void ClearReport() override { counted_.clear(); }
     void GetReport(uint32_t report) override;
     void Sync(uint32_t data, uint32_t size) override;
@@ -997,6 +1026,8 @@ private:
     bool RebuildTargetSingleSample(Target* t);
     bool CreateTargetImage(Target* t);
     void DestroyTargets();
+    void SweepTargets(Target* keep_target = nullptr);
+    static uint64_t SampledTargetKey(uint32_t a, bool dp, uint32_t gw, uint32_t gh);
     // a surface reused at another size/format: move its GPU objects to the retire lists instead of
     // leaking them (the guest reuses scratch surfaces between sizes every frame)
     void RetireTargetResources(Target* t);
@@ -7524,7 +7555,7 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth, bool shadow_ma
         // count; its old contents are gone anyway and the title draws/clears it next. A target
         // whose guest bytes are newer this frame skips that restore: UploadTarget needs the
         // single-sample image anyway, so rebuilding to MSAA first is a wasted allocate/free pair.
-        const bool needs_upload = !depth && (DirtySince(*t) || t->upload_pending);
+        const bool needs_upload = !depth && (TargetCpuModified(*t) || t->upload_pending);
         // a target that fell back to one sample after a failed allocation waits for an MSAA
         // setting change (or a resize, below) instead of retrying on every bind
         const uint32_t want_samples = WantSamples(d.data, shadow_match);
@@ -7554,7 +7585,9 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth, bool shadow_ma
             t->cpu = false;
             t->upload_pending = false;
             t->scene_frame = ~0ull;
+            t->mem_bytes = uint32_t(std::min<uint64_t>(LevelSize(d, 0), UINT32_MAX));
             RecordEpoch(*t);
+            t->sig = (t->mem_bytes && mem::IsCommitted(t->data)) ? MemSig(t->data, t->mem_bytes) : 0;
             if (!CreateTargetImages(*t)) {
                 targets_.erase(it);
                 targets_gen_++;
@@ -7565,6 +7598,9 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth, bool shadow_ma
         t->header = s.header;
         t->size = s.size;
         t->last_use = frames_ + 1;
+        if (target_index_gen_ == targets_gen_) {
+            target_index_[SampledTargetKey(t->data, t->depth, t->gw, t->gh)] = t;
+        }
         if (needs_upload) {
             EndRecord(true);
             UploadTarget(t);
@@ -7599,6 +7635,7 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth, bool shadow_ma
     t->swizzled = !d.linear;
     t->depth = depth;
     t->bytes = uint8_t(std::max<uint32_t>(1u, Format(d.format).bits / 8));
+    t->mem_bytes = uint32_t(std::min<uint64_t>(LevelSize(d, 0), UINT32_MAX));
     t->format = depth ? depth_format_ : VK_FORMAT_B8G8R8A8_UNORM;
 
     t->samples = WantSamples(d.data, shadow_match);
@@ -7612,26 +7649,9 @@ Target* VulkanBackend::EnsureTarget(const Surface& s, bool depth, bool shadow_ma
     }
     targets_[key] = t;
     targets_gen_++;
-    // a reused address can collect a few shapes; drop the ones idle for a long time. Small targets
-    // stay for a minute, as on D3D12 (76e299a): the top-right HUD icon is a 104x60 target the game
-    // redraws on weapon changes but samples only when the HUD layer redraws, and once dropped the
-    // game falls back to the static FS texture in guest memory.
-    if (targets_.size() > 64) {
-        constexpr uint64_t kSmallTargetPixels = 128 * 128;
-        for (auto e = targets_.begin(); e != targets_.end();) {
-            Target* c = e->second;
-            const uint64_t keep = uint64_t(c->gw) * c->gh <= kSmallTargetPixels ? 3600 : 600;
-            if (c != t && c->last_use + keep < frames_) {
-                RetireTargetResources(c);
-                delete c;
-                e = targets_.erase(e);
-                targets_gen_++;
-            } else {
-                ++e;
-            }
-        }
-    }
+    if (targets_.size() > 64) SweepTargets(t);
     RecordEpoch(*t);
+    t->sig = (t->mem_bytes && mem::IsCommitted(t->data)) ? MemSig(t->data, t->mem_bytes) : 0;
     // A multisampled image cannot be a transfer destination. Scene targets are cleared or drawn
     // before they are read; if the title later writes one through guest memory, the reuse path
     // rebuilds it single-sample and uploads the bytes. Uploading here would write only the resolve
@@ -7802,8 +7822,79 @@ bool VulkanBackend::UploadTarget(Target* t) {
     vkUnmapMemory(device_, memory);
     staging_pending_.emplace_back(buffer, memory);
     RecordEpoch(*t);
+    t->sig = (t->mem_bytes && mem::IsCommitted(t->data)) ? MemSig(t->data, t->mem_bytes) : 0;
     t->cpu = true;
     return true;
+}
+
+void VulkanBackend::SweepTargets(Target* keep_target) {
+    for (auto e = targets_.begin(); e != targets_.end();) {
+        Target* c = e->second;
+        if (c == keep_target) {
+            ++e;
+            continue;
+        }
+        if (!IsSmallTarget(c->gw, c->gh)) {
+            if (frames_ > c->last_use && frames_ - c->last_use > 600) {
+                RetireTargetResources(c);
+                delete c;
+                e = targets_.erase(e);
+                targets_gen_++;
+            } else {
+                ++e;
+            }
+            continue;
+        }
+        const bool stale = frames_ > c->last_use && frames_ - c->last_use > 8;
+        if (!stale) {
+            ++e;
+            continue;
+        }
+        const bool committed = mem::IsCommitted(c->data);
+        uint64_t cur_sig = c->sig;
+        if (committed && !c->depth && c->mem_bytes > 0 && c->mem_bytes <= kTargetSigWholeMax) {
+            cur_sig = MemSig(c->data, c->mem_bytes);
+        }
+        if (ShouldEvictIdleSmallTarget(c->depth, committed, c->mem_bytes, c->sig, cur_sig)) {
+            RetireTargetResources(c);
+            delete c;
+            e = targets_.erase(e);
+            targets_gen_++;
+        } else {
+            ++e;
+        }
+    }
+    std::vector<std::pair<uint64_t, TargetKey>> idle;
+    for (const auto& [k, c] : targets_) {
+        if (c == keep_target || !IsSmallTarget(c->gw, c->gh)) continue;
+        if (frames_ > c->last_use && frames_ - c->last_use > 8) idle.emplace_back(c->last_use, k);
+    }
+    if (idle.size() > kMaxIdleSmallTargets) {
+        std::sort(idle.begin(), idle.end(), [](const auto& a, const auto& b) { return a.first < b.first; });
+        for (size_t i = 0; i < idle.size() - kMaxIdleSmallTargets; i++) {
+            if (auto it = targets_.find(idle[i].second); it != targets_.end()) {
+                RetireTargetResources(it->second);
+                delete it->second;
+                targets_.erase(it);
+                targets_gen_++;
+            }
+        }
+    }
+}
+
+void VulkanBackend::InvalidateMemory(uint32_t va, uint32_t size) {
+    for (auto e = targets_.begin(); e != targets_.end();) {
+        Target* c = e->second;
+        if (GuestRangesOverlap(c->data, c->mem_bytes, va, size)) {
+            if (c == pass_rt_ || c == pass_ds_) FlushPass();
+            RetireTargetResources(c);
+            delete c;
+            e = targets_.erase(e);
+            targets_gen_++;
+        } else {
+            ++e;
+        }
+    }
 }
 
 bool VulkanBackend::ReadTarget(Target* t) {
@@ -7853,6 +7944,7 @@ bool VulkanBackend::ReadTarget(Target* t) {
     vkFreeMemory(device_, memory, nullptr);
     t->drawn = false;
     RecordEpoch(*t);
+    t->sig = (t->mem_bytes && mem::IsCommitted(t->data)) ? MemSig(t->data, t->mem_bytes) : 0;
     return true;
 }
 
@@ -7927,28 +8019,21 @@ void VulkanBackend::WriteGuestPixels(Target* t, const uint8_t* src, uint32_t src
     WriteGuestSurface(t->data, t->size, src, src_w, src_h, pitch, t->gw, t->gh, t->pitch, t->swizzled, t->bytes);
 }
 
-// a content signature: small surfaces whole, large ones as evenly spaced samples
-uint64_t MemSig(uint32_t data, uint32_t total) {
-    const uint8_t* p = static_cast<const uint8_t*>(kernel::HostPtr(data));
-    if (!p || !total) return 0;
-    constexpr uint32_t kWhole = 65536, kSamples = 64, kSampleBytes = 64;
-    uint64_t sig = Hash(&total, sizeof(total));
-    if (total <= kWhole) return Hash(p, total, sig);
-    for (uint32_t i = 0; i < kSamples; i++)
-        sig = Hash(p + uint64_t(total - kSampleBytes) * i / (kSamples - 1), kSampleBytes, sig);
-    return sig;
+uint64_t VulkanBackend::SampledTargetKey(uint32_t a, bool dp, uint32_t gw, uint32_t gh) {
+    return uint64_t(a) | uint64_t(dp) << 32 | uint64_t(gw & 0x3FFF) << 33 | uint64_t(gh & 0x3FFF) << 47;
 }
 
 Target* VulkanBackend::SampledTarget(uint32_t data, bool depth, uint32_t w, uint32_t h) {
-    auto key = [](uint32_t a, bool dp, uint32_t gw, uint32_t gh) {
-        return uint64_t(a) | uint64_t(dp) << 32 | uint64_t(gw & 0x3FFF) << 33 | uint64_t(gh & 0x3FFF) << 47;
-    };
     if (target_index_gen_ != targets_gen_) {
         target_index_.clear();
-        for (auto& [tk, cand] : targets_) target_index_.try_emplace(key(cand->data, cand->depth, cand->gw, cand->gh), cand);
+        for (auto& [tk, cand] : targets_) {
+            const uint64_t k = SampledTargetKey(cand->data, cand->depth, cand->gw, cand->gh);
+            auto [it, inserted] = target_index_.emplace(k, cand);
+            if (!inserted && cand->last_use > it->second->last_use) it->second = cand;
+        }
         target_index_gen_ = targets_gen_;
     }
-    auto it = target_index_.find(key(data, depth, w, h));
+    auto it = target_index_.find(SampledTargetKey(data, depth, w, h));
     return it != target_index_.end() ? it->second : nullptr;
 }
 
@@ -7996,6 +8081,39 @@ Tex* VulkanBackend::EnsureTexture(const State& s, int stage, bool* is_target) {
         // D3D12 BindTexture: only a target of the texture's size is sampled; any other size reads guest memory
         Target* target = SampledTarget(d.data, depth_tex, d.width, d.height);
         if (target) {
+            const bool stale = frames_ > target->last_use && frames_ - target->last_use > 8;
+            const bool committed = mem::IsCommitted(target->data);
+            uint64_t cur_sig = target->sig;
+            if (stale && committed && !target->depth && target->mem_bytes > 0 &&
+                target->mem_bytes <= kTargetSigWholeMax) {
+                cur_sig = MemSig(target->data, target->mem_bytes);
+            }
+            const bool rejected =
+                stale && (!committed || ShouldRejectStaleSampledTarget(stale, target->depth, d.format,
+                                                                       target->guest_format, target->mem_bytes,
+                                                                       target->sig, cur_sig));
+            if (rejected) {
+                if (target != pass_rt_ && target != pass_ds_) {
+                    for (auto e = targets_.begin(); e != targets_.end(); ++e) {
+                        if (e->second == target) {
+                            RetireTargetResources(target);
+                            delete target;
+                            targets_.erase(e);
+                            targets_gen_++;
+                            break;
+                        }
+                    }
+                }
+                target = nullptr;
+            }
+        }
+        if (target) {
+            if (!target->depth && target->upload_pending) {
+                if (DeferredWrites(target)) FlushDeferredScene();
+                EndRecord(true);
+                UploadTarget(target);
+                target->upload_pending = false;
+            }
             target->last_use = frames_ + 1;
             if (target->data == s.rt.data || target->data == s.zs.data) {
                 if (perf_) perf_feedback_++;
@@ -9138,7 +9256,9 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
         info[size_t(i)].rect = d.linear ? 1 : 0;
         if (Format(d.format).depth) info[size_t(i)].shadow = uint8_t(d.format == 0x2C || d.format == 0x30 ? 2 : 1);
         bool is_target = false;
+        const uint64_t gen_before = targets_gen_;
         tex[size_t(i)] = EnsureTexture(s, i, &is_target);
+        if (targets_gen_ != gen_before) newest_rt = s.rt.data ? NewestTarget(s.rt.data, false) : nullptr;
         tex_targets[size_t(i)] = is_target ? sampled_target_ : nullptr;
         tex_reasons[size_t(i)] = tex_reason_;
         if (is_target) info[size_t(i)].flags |= kTexTarget;
@@ -9531,6 +9651,10 @@ void VulkanBackend::Draw(const State& s, uint32_t prim, uint32_t start, uint32_t
     const uint32_t host_w = rt ? rt->w : ds->w, host_h = rt ? rt->h : ds->h;
     c.tscale[0] = float(host_w) / float(std::max(1u, size.w));
     c.tscale[1] = float(host_h) / float(std::max(1u, size.h));
+    // points: host pixels per console pixel, also keeps them off the far edge pull out of screen passes
+    if (k.topo == uint32_t(Topology::Points)) c.surf[3] = c.tscale[0];
+    // lines: negative, half a pixel onto the host's pixel centers (the vertex epilogue), widened by LineHlsl
+    else if (k.topo == uint32_t(Topology::Lines)) c.surf[3] = -c.tscale[0];
     c.tscale[2] = UiSqueeze(s, a, info, tex, rt);
     c.tscale[3] = shadow_spacing_;
     // the frame's size when the draw targets the frame, for RegionClip's full-frame composites
@@ -12480,6 +12604,7 @@ void VulkanBackend::Present(const Surface& front) {
     }
     ResetFrame();
     ++frames_;
+    if (frames_ % 60 == 0) SweepTargets();
     presents_seen_.store(frames_);
     if (sampler::g_base) sampler::g_frames++;
     if (frames_ % 600 == 0) sampler::Dump();

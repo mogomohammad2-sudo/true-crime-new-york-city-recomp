@@ -50,7 +50,8 @@ struct Target {
     bool has_depth = false;  // ever bound with a depth buffer: never a shadow image (NoteShadowImage)
     float range = 1;         // colour held divided by it until the extension resolves the target
     uint64_t tag = ~0ull;    // the extension's
-    uint32_t guest_format = ~0u;  // guest surface format it was made for (~0: unknown)
+    uint32_t guest_format = ~0u;  // 8-bit XDK D3DFORMAT byte it was made for (~0: unknown)
+    uint64_t last_use = 0;        // frame this target was last bound or sampled
     float depth_clear = 0.0f;    // last host clear of this depth surface
 };
 

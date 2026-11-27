@@ -31,6 +31,9 @@ static std::recursive_mutex g_lock;
 static std::atomic<uint64_t> g_layout{1};
 static void LayoutChanged() { g_layout.fetch_add(1, std::memory_order_release); }
 static std::atomic<uint64_t> g_alloc_size_misses{0};  // XBE_PERF's AllocationSize cache misses
+static std::atomic<FreeCallback> g_free_cb{nullptr};
+
+void SetFreeCallback(FreeCallback cb) { g_free_cb.store(cb, std::memory_order_release); }
 
 uint8_t* Base() { return g_base; }
 
@@ -399,7 +402,7 @@ uint32_t AllocateVirtual(uint32_t& base, uint32_t& size, uint32_t type, uint32_t
 }
 
 uint32_t FreeVirtual(uint32_t& base, uint32_t& size, uint32_t type) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::unique_lock<std::recursive_mutex> lock(g_lock);
     LayoutChanged();
     uint32_t start;
     Reservation* r = FindReservation(base, &start);
@@ -415,6 +418,10 @@ uint32_t FreeVirtual(uint32_t& base, uint32_t& size, uint32_t type) {
         g_user.Release(start, sz);
         base = start;
         size = sz;
+        lock.unlock();
+        if (sz) {
+            if (auto cb = g_free_cb.load(std::memory_order_acquire)) cb(start, sz);
+        }
         return 0;
     }
     uint32_t first = base & ~(kPage - 1);
@@ -429,8 +436,13 @@ uint32_t FreeVirtual(uint32_t& base, uint32_t& size, uint32_t type) {
             --g_virtual_committed_pages;
         }
     }
+    const uint32_t freed_size = end - first;
     base = first;
-    size = end - first;
+    size = freed_size;
+    lock.unlock();
+    if (freed_size) {
+        if (auto cb = g_free_cb.load(std::memory_order_acquire)) cb(first, freed_size);
+    }
     return 0;
 }
 
@@ -553,15 +565,20 @@ void DumpContigLedger() {
 }
 
 void FreeContiguous(uint32_t va) {
-    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    std::unique_lock<std::recursive_mutex> lock(g_lock);
     LayoutChanged();
     if (ContigTrace()) g_contig_live.erase(va);
-    uint32_t size;
-    if (g_contig.Free(va, &size)) {
+    uint32_t size = 0;
+    const bool freed = g_contig.Free(va, &size);
+    if (freed) {
         Decommit(va, size);
         if (CityTrace() && size >= 0x4000)
             LOGR("citymem: free %u KB at %08X, %llu KB in use", size >> 10, va,
                  static_cast<unsigned long long>(g_contig.Used() >> 10));
+    }
+    lock.unlock();
+    if (freed && size) {
+        if (auto cb = g_free_cb.load(std::memory_order_acquire)) cb(va, size);
     }
 }
 

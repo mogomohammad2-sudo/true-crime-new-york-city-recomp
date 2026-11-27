@@ -131,6 +131,29 @@ gpu::State g_state;
 std::unique_ptr<gpu::Backend> g_backend;
 std::recursive_mutex g_lock;
 
+// Guest frees may run on background streaming threads; buffer them under a leaf lock
+// and flush onto g_backend under d3d::g_lock before any GPU command uses the addresses.
+std::mutex g_free_lock;
+std::vector<std::pair<uint32_t, uint32_t>> g_pending_frees;
+std::atomic<bool> g_has_pending_frees{false};
+
+void OnGuestMemoryFreed(uint32_t va, uint32_t size) {
+    std::lock_guard<std::mutex> lock(g_free_lock);
+    g_pending_frees.emplace_back(va, size);
+    g_has_pending_frees.store(true, std::memory_order_release);
+}
+
+void FlushPendingFrees() {
+    if (!g_has_pending_frees.load(std::memory_order_acquire) || !g_backend) return;
+    std::vector<std::pair<uint32_t, uint32_t>> ranges;
+    {
+        std::lock_guard<std::mutex> lock(g_free_lock);
+        ranges.swap(g_pending_frees);
+        g_has_pending_frees.store(false, std::memory_order_relaxed);
+    }
+    for (const auto& [va, size] : ranges) g_backend->InvalidateMemory(va, size);
+}
+
 // every write to g_state.simple goes through here or marks it
 void SetSimple(uint32_t method, uint32_t v) {
     g_state.simple[method >> 2] = v;
@@ -439,6 +462,7 @@ void SetFrameBuffers(const char* caller, uint32_t pp) {
             kernel::Shutdown(1);
         }
         if (kRenderThread) g_backend = gpu::CreateThreadedBackend(std::move(g_backend));
+        mem::SetFreeCallback(OnGuestMemoryFreed);
     }
     g_state.viewport = {0, 0, w, h, 0.0f, 1.0f};
     SetDev(kDevRenderTarget, g_buffers[1]);
@@ -793,6 +817,13 @@ bool g_picture_shown = false;  // the last Swap presented a CPU-written buffer (
 
 uint32_t d3d::PresentCount() { return g_presents.load(); }
 
+void d3d::InvalidateTargetMemory(uint32_t va, uint32_t size) {
+    if (!va || !size) return;
+    std::lock_guard<std::recursive_mutex> lock(g_lock);
+    FlushPendingFrees();
+    if (g_backend) g_backend->InvalidateMemory(va, size);
+}
+
 HLE_STDCALL(D3DDevice_Swap, 1) {
     // TCNYC_SAMPLE on Linux: this is the title thread (it runs the game, streaming and the D3D marshalling),
     // and it has never had a profiler. logs/samples-title.txt keeps the render sampler's file separate.
@@ -876,6 +907,7 @@ HLE_STDCALL(D3DDevice_Swap, 1) {
         }
         // a frame with no draws is a picture the title wrote: a movie frame while a Bink file is open, else a page
         if (!g_frame_draws) picture.picture = movie ? gpu::Picture::Movie : gpu::Picture::Still;
+        FlushPendingFrees();
         g_backend->Present(picture);
         if (saved_data && g_backend->PicturesAtSurfaceBase()) W32(picture.header + 4, saved_data);
         // a frame with no draws presents a CPU-written buffer (movies, legal screen):
@@ -912,6 +944,7 @@ HLE_STDCALL(D3DDevice_Swap, 1) {
 HLE_STDCALL(D3DDevice_Clear, 6) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
     const uint8_t* rects = a[0] && a[1] ? static_cast<const uint8_t*>(HostPtr(a[1])) : nullptr;
+    FlushPendingFrees();
     if (g_backend) g_backend->Clear(g_state, a[0], rects, a[2], a[3], ArgF(a, 4), a[5]);
     // Between CPU-written pictures the title clears each front buffer, then writes the next page over only part of
     // it (the legal page leaves the bottom rows to the clear). The console's clear writes the buffer's memory; a
@@ -942,12 +975,14 @@ HLE_STDCALL(D3DDevice_Reset, 1) {
     ApplyRenderTarget(ctx, back, g_depth);
     SetFrameBuffers("Reset", a[0]);
     if (a[0]) W32(kRenderState + gpu::kRsPresentationInterval * 4, R32(a[0] + 0x30));
+    FlushPendingFrees();
     if (g_backend) g_backend->Clear(g_state, 0, nullptr, kClearTargetAndZ, 0, 1.0f, 0);
     return 0;
 }
 
 HLE_STDCALL(D3DDevice_CopyRects, 5) {
     std::lock_guard<std::recursive_mutex> lock(g_lock);
+    FlushPendingFrees();
     if (g_backend) g_backend->Copy(SurfaceOf(a[0]), SurfaceOf(a[3]), a[2], a[1], a[4]);
     return 0;
 }
@@ -1598,6 +1633,7 @@ HLE_STDCALL(D3DDevice_DrawVertices, 3) {
     Walk(Dev(kDevPush));  // a visibility test begun since the last draw counts this one
     SyncDeferred();
     NoteDrawCallerIfNeeded(ctx);
+    FlushPendingFrees();
     if (g_backend) g_backend->Draw(g_state, a[0], a[1], a[2], nullptr);
     g_frame_draws++;
     gpu::RetainVertexAttributes(g_state, a[1], a[2], nullptr);
@@ -1612,6 +1648,7 @@ HLE_STDCALL(D3DDevice_DrawIndexedVertices, 3) {
     SyncDeferred();
     NoteDrawCallerIfNeeded(ctx);
     const uint8_t* indices = a[2] ? static_cast<const uint8_t*>(HostPtr(a[2])) : nullptr;
+    FlushPendingFrees();
     if (g_backend) g_backend->Draw(g_state, a[0], 0, a[1], indices);
     g_frame_draws++;
     gpu::RetainVertexAttributes(g_state, 0, a[1], indices);
@@ -1655,6 +1692,7 @@ void DrawUp(uint32_t prim, uint32_t count, const void* vertices, uint32_t stride
     SyncDeferred();
     auto stream = g_state.streams[0];
     g_state.streams[0] = {UpVertices(vertices, count * stride), stride};
+    FlushPendingFrees();
     g_backend->Draw(g_state, prim, 0, count, nullptr);
     g_frame_draws++;
     gpu::RetainVertexAttributes(g_state, 0, count, nullptr);
