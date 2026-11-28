@@ -1,5 +1,6 @@
 // The developer debug menu: F9 in dev builds (TCNYC_DEV_TOOLS) only.
 // Missions: every case and mission in the story table, with a jump button.
+// Races: the street race side missions, started as if accepted at their start trigger.
 // World: time of day. Info: game state.
 // It reads game memory directly and sends changes through dev.h's requests,
 // which the game thread applies at its next frame.
@@ -97,6 +98,39 @@ void MissionsTab() {
         ImGui::PopID();
     }
     ImGui::EndChild();
+}
+
+void RacesTab() {
+    if (!InGame()) {
+        ImGui::TextDisabled("The game has not started yet.");
+        return;
+    }
+    const bool gameplay = InGameplay();
+    if (!gameplay) ImGui::TextColored({1.0f, 0.7f, 0.3f, 1.0f}, "Load a save first: races only start in gameplay.");
+    else if (!PlayerInVehicle())
+        ImGui::TextColored({1.0f, 0.7f, 0.3f, 1.0f}, "Nick is on foot: the game only offers races in a car.");
+    ImGui::TextWrapped("Starts the race as accepting it at its start point does (0x1A6870), at Nick's position, "
+                       "with no entry fee or car class check. Env: XBE_DEV_RACE=<1-11 or name>.");
+    int current_case = -1, current_mission = -1;
+    CurrentMission(current_case, current_mission);
+    const std::vector<Mission> races = StreetRaces();
+    if (races.empty()) ImGui::TextDisabled("No StreetRacing case in the story table.");
+    for (const Mission &m : races) {
+        ImGui::PushID(m.mission_index);
+        ImGui::BeginDisabled(!gameplay);
+        if (ImGui::SmallButton("Start")) {
+            RequestRace(m.mission_index);
+            Close();
+        }
+        ImGui::EndDisabled();
+        ImGui::SameLine();
+        const bool current = m.case_index == current_case && m.mission_index == current_mission;
+        if (current) ImGui::TextColored({0.4f, 0.9f, 0.4f, 1.0f}, "%d  %s  (current)", m.mission_index, m.title.c_str());
+        else ImGui::Text("%d  %s", m.mission_index, m.title.c_str());
+        ImGui::SameLine();
+        ImGui::TextDisabled("%s", m.id.c_str());
+        ImGui::PopID();
+    }
 }
 
 char g_stage_filter[64] = "";
@@ -409,6 +443,10 @@ void DrawMenu() {
         if (ImGui::BeginTabBar("tabs")) {
             if (ImGui::BeginTabItem("Missions")) {
                 MissionsTab();
+                ImGui::EndTabItem();
+            }
+            if (ImGui::BeginTabItem("Races")) {
+                RacesTab();
                 ImGui::EndTabItem();
             }
             if (ImGui::BeginTabItem("Stages")) {

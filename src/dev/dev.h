@@ -77,6 +77,12 @@ void PlayerFrame(X86Context &ctx);    // once a frame, from OnFrame
 void RequestMission(int case_index, int mission_index);
 void RequestClock(int hour, int minute);
 
+// street races: the StreetRacing case's missions; the race index is the mission index
+std::vector<Mission> StreetRaces();
+std::string RaceName(int race);  // mission id, e.g. StreetRace05
+bool PlayerInVehicle();          // the race triggers only fire in a car
+void RequestRace(int race);      // as accepting the race at its start trigger (0x1A6870)
+
 // vehicle spawner and weather override (dev_world.cpp)
 void WorldFrame(X86Context &ctx); // once a frame in gameplay, from OnFrame
 void VehiclesWeatherUi();

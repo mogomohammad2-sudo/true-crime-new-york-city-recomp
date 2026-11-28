@@ -74,6 +74,7 @@ constexpr uint32_t TC_ADDR(uint32_t usa) {
         case 0x00191650u: return 0x00191D50u;
         case 0x00191800u: return 0x00191F00u;
         case 0x001B50ECu: return 0x001B594Cu;
+        case 0x001A6870u: return 0x001A6FA0u;  // start street race (dev menu)
         case 0x001BFFFBu: return 0x001C085Bu;
         case 0x001CCC46u: return 0x001CD4A6u;
         case 0x001CCC72u: return 0x001CD4D2u;

@@ -9,6 +9,9 @@
 //   XBE_DEV_CLOCK=<hh:mm>     set the time of day, the same way
 //   XBE_DEV_DELAY=<frames>    run them once by themselves, that many frames after
 //                             the game object exists
+//   XBE_DEV_RACE=<n|name>     start street race n (1-11) or a StreetRacing mission by name
+//                             (e.g. StreetRace05, StreetRaceQualify), on F8 or by itself
+//                             XBE_DEV_RACE_DELAY frames (default 300) into gameplay
 // Addresses are XBE virtual addresses, as in generated/game's sub_ names.
 
 #include "dev/dev.h"
@@ -25,6 +28,7 @@
 #include "game/game_addresses.h"
 #include "common/graphics_menu.h"
 #include "common/guest_values.h"
+#include "core/dev_env.h"
 #include "core/log.h"
 #include "dev/level_names.h"
 #include "kernel/kernel.h"
@@ -50,8 +54,17 @@ constexpr uint32_t kPendingCase = 0x2AA4;
 constexpr uint32_t kPendingMission = 0x2AA8;
 constexpr uint32_t kPendingFlag = 0x19D;
 constexpr uint32_t kStartTransition = TC_ADDR(0x7F510); // thiscall int(int mode)
+// Street races: a race start trigger (object update 0xD2B30, race index at +0x80) fires when the player
+// drives into it in a car of an allowed class (0x1A67F0), opens the entry-fee menu (0xB1A80) and, once the
+// player accepts, calls 0x1A6870(race) (0xD2E8A). That looks up the StreetRacing case (0x7EFA0) and starts
+// mission `race` of it at the player's transform: game.0x8A6E0(case, race, matrix). Race 10 (the final
+// race) skips the menu. The race index is the mission index in the StreetRacing case.
+constexpr uint32_t kStartStreetRace = TC_ADDR(0x1A6870); // cdecl void(int race)
+constexpr uint32_t kPlayer = TC_ADDR(0x37D284);
+constexpr uint32_t kPlayerControlled = 0x28;  // what the player controls; a vehicle when +0x18 == 2
+constexpr uint32_t kRacingCase = 0xB98649DA;  // CRC-32 of "StreetRacing"
 
-std::atomic<int> g_request_case{-1}, g_request_mission{-1}, g_request_clock{-1};
+std::atomic<int> g_request_case{-1}, g_request_mission{-1}, g_request_clock{-1}, g_request_race{-1};
 
 const char *Env(const char *name) {
     const char *v = std::getenv(name);
@@ -100,18 +113,79 @@ void ApplyClock(X86Context &ctx, int minutes) {
     LOGR("dev: clock set to %02d:%02d", minutes / 60, minutes % 60);
 }
 
-// the environment variable actions, on F8 or once after XBE_DEV_DELAY frames
-void EnvironmentActions(X86Context &ctx, uint32_t game) {
-    const char *mission = Env("XBE_DEV_MISSION");
-    const char *clock = Env("XBE_DEV_CLOCK");
-    if (!mission && !clock) return;
-    static bool was_down = false, done = false;
-    static int frames = 0;
+// the title screen's attract demo runs with a gameplay camera, so InGameplay alone lets a race start there
+bool InAttractDemo() {
+    int c = -1, m = -1;
+    if (!dev::CurrentMission(c, m)) return false;
+    // ATTRACTMODEMS is a mission of the test case, not a case of its own
+    for (const dev::Case &entry : dev::StoryTable())
+        for (const dev::Mission &mission : entry.missions)
+            if (mission.case_index == c && mission.mission_index == m) return mission.hash == guest::Crc32("ATTRACTMODEMS");
+    return false;
+}
+
+bool CanStartRace() {
+    if (!dev::InGameplay()) LOGR("dev: race start ignored, not in gameplay yet");
+    else if (InAttractDemo()) LOGR("dev: race start ignored, the attract demo is running");
+    else return true;
+    return false;
+}
+
+void ApplyRace(X86Context &ctx, int race) {
+    LOGR("dev: start street race %d (%s), player %s", race, dev::RaceName(race).c_str(),
+         dev::PlayerInVehicle() ? "in a vehicle" : "on foot");
+    kernel::CallGuest(ctx, kStartStreetRace, {uint32_t(race)});
+}
+
+// XBE_DEV_RACE: a race number (1-11) or a StreetRacing mission name; -1 if not found
+int RaceFromEnv(const char *value) {
+    char *end = nullptr;
+    const long n = std::strtol(value, &end, 10);
+    char name[32];
+    if (end && !*end) std::snprintf(name, sizeof(name), "StreetRace%02ld", n);
+    else std::snprintf(name, sizeof(name), "%s", value);
+    for (const dev::Mission &m : dev::StreetRaces())
+        if (m.id == name) return m.mission_index;
+    return -1;
+}
+
+bool F8Pressed() {
+    static bool was_down = false;
     DWORD pid = 0;
     GetWindowThreadProcessId(GetForegroundWindow(), &pid);
     const bool down = pid == GetCurrentProcessId() && (GetAsyncKeyState(VK_F8) & 0x8000);
-    const bool hotkey = down && !was_down;
+    const bool pressed = down && !was_down;
     was_down = down;
+    return pressed;
+}
+
+// XBE_DEV_RACE, on F8 or once after XBE_DEV_RACE_DELAY frames of gameplay
+void RaceEnvironmentAction(X86Context &ctx, bool hotkey) {
+    const char *value = DevEnv("XBE_DEV_RACE");
+    if (!value || !*value) return;
+    static bool done = false;
+    static int frames = 0;
+    bool timed = false;
+    if (!done && dev::InGameplay() && !InAttractDemo()) {
+        const char *delay = DevEnv("XBE_DEV_RACE_DELAY");
+        if (++frames >= (delay && *delay ? std::atoi(delay) : 300)) timed = done = true;
+    }
+    if (!hotkey && !timed) return;
+    if (!CanStartRace()) return;
+    const int race = RaceFromEnv(value);
+    if (race < 0) LOGR("dev: street race %s is not in the StreetRacing case", value);
+    else ApplyRace(ctx, race);
+}
+
+// the environment variable actions, on F8 or once after XBE_DEV_DELAY frames
+void EnvironmentActions(X86Context &ctx, uint32_t game) {
+    const bool hotkey = F8Pressed();
+    RaceEnvironmentAction(ctx, hotkey);
+    const char *mission = Env("XBE_DEV_MISSION");
+    const char *clock = Env("XBE_DEV_CLOCK");
+    if (!mission && !clock) return;
+    static bool done = false;
+    static int frames = 0;
     bool timed = false;
     if (!done)
         if (const char *delay = Env("XBE_DEV_DELAY"))
@@ -206,6 +280,28 @@ void RequestMission(int case_index, int mission_index) {
 
 void RequestClock(int hour, int minute) { g_request_clock.store(hour * 60 + minute); }
 
+std::vector<Mission> StreetRaces() {
+    for (Case &c : StoryTable())
+        if (c.hash == kRacingCase) return std::move(c.missions);
+    return {};
+}
+
+std::string RaceName(int race) {
+    for (const Mission &m : StreetRaces())
+        if (m.mission_index == race) return m.id;
+    return "?";
+}
+
+bool PlayerInVehicle() {
+    if (!InGame() || !mem::IsCommitted(kPlayer)) return false;
+    const uint32_t player = kernel::R32(kPlayer);
+    if (!player || !mem::IsCommitted(player + kPlayerControlled)) return false;
+    const uint32_t controlled = kernel::R32(player + kPlayerControlled);
+    return controlled && mem::IsCommitted(controlled + 0x18) && kernel::G<uint8_t>(controlled + 0x18) == 2;
+}
+
+void RequestRace(int race) { g_request_race.store(race); }
+
 void OnFrame(X86Context &ctx) {
     ScriptsFrame();
     const uint32_t game = GameObject();
@@ -219,6 +315,10 @@ void OnFrame(X86Context &ctx) {
             ApplyMission(ctx, game, c, m);
         else
             LOGR("dev: mission jump ignored, not in gameplay yet");
+    }
+    const int race = g_request_race.exchange(-1);
+    if (race >= 0) {
+        if (CanStartRace()) ApplyRace(ctx, race);
     }
     EnvironmentActions(ctx, game);
     if (InGameplay()) {
