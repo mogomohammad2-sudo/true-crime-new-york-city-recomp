@@ -172,19 +172,22 @@ X86_FUNC(sub_0021C800) {
     }
 }
 
-// The distant city's skyline: a strip of building cut-outs drawn by 0x13C390 from 0x13F2BB, inside the
-// distant-city pass. Its texture is plain white and the game's fog leaves it nearly unfogged, so on the console
-// too it stands out as a white silhouette between the buildings. Drawn entirely in the fog colour, it reads as
-// far-off city in the haze; its cut-out alpha is kept. (Left out, the sky's bare horizon band shows instead.)
+// The distant city's skyline: a strip of building cut-outs drawn by 0x13C390 from 0x13F2BB (and, while
+// cross-fading out the previous district's skyline, from 0x13F353), inside the distant-city pass. Its texture
+// is plain white and the game's fog leaves it nearly unfogged, so on the console too it stands out as a white
+// silhouette between the buildings. Drawn entirely in the fog colour, it reads as far-off city in the haze; its
+// cut-out alpha is kept. (Left out, the sky's bare horizon band shows instead.)
 X86_EXTERN_FUNC(__imp__sub_0013C390);
 X86_FUNC(sub_0013C390) {
     constexpr uint32_t kSkylineReturn = TC_ADDR(0x0013F2BB);
-    if (X86_MEM32(ctx.esp) != kSkylineReturn) {
+    constexpr uint32_t kSkylineFadeReturn = TC_ADDR(0x0013F353);
+    const uint32_t ret = X86_MEM32(ctx.esp);
+    if (ret != kSkylineReturn && ret != kSkylineFadeReturn) {
         __imp__sub_0013C390(ctx, base);
         return;
     }
-    {   // the outer city ring draws here, after the game's distant cells and before the skyline (city_stream.cpp)
-
+    if (ret == kSkylineReturn) {
+        // the outer city ring draws here, after the game's distant cells and before the skyline (city_stream.cpp)
         ::DrawRingInDistantPass(base, ctx);
     }
     {

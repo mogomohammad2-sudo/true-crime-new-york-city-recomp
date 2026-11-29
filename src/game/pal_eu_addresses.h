@@ -44,6 +44,7 @@ constexpr uint32_t TC_ADDR(uint32_t usa) {
         case 0x0013EB08u: return 0x0013F048u;
         case 0x0013F188u: return 0x0013F6C8u;
         case 0x0013F2BBu: return 0x0013F7FBu;
+        case 0x0013F353u: return 0x0013F893u;
         case 0x0013F3DAu: return 0x0013F91Au;
         case 0x0013F5CAu: return 0x0013FB0Au;
         case 0x0013F7C2u: return 0x0013FD02u;
@@ -71,8 +72,8 @@ constexpr uint32_t TC_ADDR(uint32_t usa) {
         case 0x0016FCC0u: return 0x00170200u;
         case 0x00191650u: return 0x00191B90u;
         case 0x00191800u: return 0x00191D40u;
-        case 0x001B50ECu: return 0x001B57ECu;
         case 0x001A6870u: return 0x001A6E20u;  // start street race (dev menu)
+        case 0x001B50ECu: return 0x001B57ECu;
         case 0x001BFFFBu: return 0x001C06FBu;
         case 0x001CCC46u: return 0x001CD346u;
         case 0x001CCC72u: return 0x001CD372u;
@@ -214,6 +215,9 @@ constexpr uint32_t TC_ADDR(uint32_t usa) {
         case 0x00373568u: return 0x00373D38u;  // CompressedFightingStyles translationTable
         case 0x00373574u: return 0x00373D44u;  // CompressedWeapons count
         case 0x00373578u: return 0x00373D48u;  // CompressedWeapons translationTable
+        case 0x000FCFA0u: return 0x000FD4E0u;  // GetCurrentScriptActor
+        case 0x0016DA10u: return 0x0016DF50u;  // PedNav::GetAwayFromRoadDir
+        case 0x0021EC00u: return 0x0021F1C0u;  // Object::GetPos
         default: return usa;
     }
 }
@@ -589,3 +593,5 @@ constexpr uint32_t TC_ADDR(uint32_t usa) {
 #define __imp__sub_000C3750 __imp__sub_000C3B10
 #define sub_000BB930 sub_000BBD20
 #define __imp__sub_000BB930 __imp__sub_000BBD20
+#define sub_001707A0 sub_00170CE0
+#define __imp__sub_001707A0 __imp__sub_00170CE0

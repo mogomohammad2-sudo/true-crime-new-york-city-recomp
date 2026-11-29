@@ -6,7 +6,7 @@
 
 #include "kernel/kernel.h"
 #include "kernel/memory.h"
-#include "xdk/hle.h"
+#include "cpu/x86_ops.h"
 
 namespace kernel {
 uint8_t* g_base = nullptr;

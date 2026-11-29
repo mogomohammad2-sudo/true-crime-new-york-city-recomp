@@ -11,6 +11,7 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #else
+#include <csignal>
 #include <pthread.h>
 #include <sys/resource.h>
 #endif
@@ -145,6 +146,24 @@ bool Spawn(std::function<void()> fn) {
     pthread_attr_setstacksize(&attr, 64u << 20);
     pthread_t th;
     const int rc = pthread_create(&th, &attr, [](void* p) -> void* {
+        // Give each guest thread its own signal stack so a host stack overflow still logs a crash report.
+        struct AltStackGuard {
+            std::unique_ptr<char[]> mem;
+            bool active = false;
+            AltStackGuard() : mem(new char[128 * 1024]) {
+                stack_t ss{};
+                ss.ss_sp = mem.get();
+                ss.ss_size = 128 * 1024;
+                active = sigaltstack(&ss, nullptr) == 0;
+            }
+            ~AltStackGuard() {
+                if (active) {
+                    stack_t off{};
+                    off.ss_flags = SS_DISABLE;
+                    sigaltstack(&off, nullptr);
+                }
+            }
+        } alt_stack;
         std::unique_ptr<std::function<void()>> g(static_cast<std::function<void()>*>(p));
         (*g)();
         return nullptr;

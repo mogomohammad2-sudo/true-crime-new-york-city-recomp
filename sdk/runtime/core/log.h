@@ -2,6 +2,7 @@
 #include <atomic>
 #include <cstdarg>
 #include <cstdint>
+#include <cstdio>
 #include <filesystem>
 #include <string>
 
@@ -15,6 +16,9 @@ void Init(const std::filesystem::path& dir, const std::string& prefix, bool appe
 // The crash filter sets this before logging: Write then uses try_lock, so a fault
 // inside a logger that already holds the mutex still reaches stderr.
 void EnterCrashMode();
+// Mirror only the calling thread's log lines. Clear the mirror before closing it.
+void SetCrashMirror(std::FILE* file);
+void ClearCrashMirrorIf(std::FILE* expected);
 void Write(Level lv, const char* fmt, ...) __attribute__((format(printf, 2, 3)));
 void Flush();
 const std::string& Path();

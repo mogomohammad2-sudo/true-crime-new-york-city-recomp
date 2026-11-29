@@ -29,10 +29,10 @@
 #include <vector>
 
 #include "core/log.h"
+#include "cpu/x86_ops.h"
 #include "kernel/kernel.h"
 #include "level_generation.h"
 #include "kernel/memory.h"
-#include "xdk/hle.h"
 
 namespace {
 

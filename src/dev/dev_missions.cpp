@@ -16,9 +16,11 @@
 
 #include "dev/dev.h"
 
+#ifdef _WIN32
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#endif
 
 #include <atomic>
 #include <cstdio>
@@ -149,7 +151,11 @@ int RaceFromEnv(const char *value) {
     return -1;
 }
 
+// F8 in the game window; Windows only (on Linux the env actions run after their delay)
 bool F8Pressed() {
+#ifndef _WIN32
+    return false;
+#else
     static bool was_down = false;
     DWORD pid = 0;
     GetWindowThreadProcessId(GetForegroundWindow(), &pid);
@@ -157,6 +163,7 @@ bool F8Pressed() {
     const bool pressed = down && !was_down;
     was_down = down;
     return pressed;
+#endif
 }
 
 // XBE_DEV_RACE, on F8 or once after XBE_DEV_RACE_DELAY frames of gameplay

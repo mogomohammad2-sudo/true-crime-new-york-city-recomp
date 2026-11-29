@@ -6,6 +6,7 @@
 #include <cerrno>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
@@ -14,6 +15,7 @@
 
 #include <fcntl.h>
 #include <sys/file.h>
+#include <sys/utsname.h>
 #include <unistd.h>
 
 #include <toml++/toml.hpp>
@@ -21,6 +23,8 @@
 #include "app/app.h"
 #include "app/settings_store.h"
 #include "core/log.h"
+#include "crash_linux.h"
+#include "image_symbols.h"
 
 namespace app {
 
@@ -65,6 +69,51 @@ bool ForceStereoOutput() {
 
 void LogSystem() {
     LOGR("Linux: SDL3 host");
+    std::time_t now = std::time(nullptr);
+    std::tm tm{};
+    localtime_r(&now, &tm);
+    char date[32] = {};
+    std::strftime(date, sizeof(date), "%Y-%m-%d %H:%M:%S", &tm);
+#ifdef TCNYC_VERSION
+    const char* version = TCNYC_VERSION;
+#else
+    const char* version = "unknown";
+#endif
+#if defined(TCNYC_DEV_TOOLS)
+    const char* kind = "dev";
+#else
+    const char* kind = "release";
+#endif
+    LOGR("Build: %s (%s, %s, build-id %s), %s", version, IMAGE_XBE, kind, linux_crash::BuildId(), date);
+    LOGR("Path: %s", ExeDir().string().c_str());
+
+    std::string pretty;
+    if (std::ifstream os("/etc/os-release"); os) {
+        for (std::string line; std::getline(os, line);) {
+            if (line.compare(0, 12, "PRETTY_NAME=") == 0) {
+                pretty = line.substr(12);
+                if (pretty.size() >= 2 && pretty.front() == '"' && pretty.back() == '"')
+                    pretty = pretty.substr(1, pretty.size() - 2);
+                break;
+            }
+        }
+    }
+    struct utsname uts {};
+    if (uname(&uts) == 0) {
+        if (!pretty.empty())
+            LOGR("OS: %s (%s %s %s)", pretty.c_str(), uts.sysname, uts.release, uts.machine);
+        else
+            LOGR("OS: %s %s %s", uts.sysname, uts.release, uts.machine);
+    } else if (!pretty.empty()) {
+        LOGR("OS: %s", pretty.c_str());
+    }
+
+    const long cpus = sysconf(_SC_NPROCESSORS_ONLN);
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long page_sz = sysconf(_SC_PAGE_SIZE);
+    if (cpus > 0) LOGR("CPU: %ld threads", cpus);
+    if (pages > 0 && page_sz > 0)
+        LOGR("RAM: %.1f GB", (double(pages) * double(page_sz)) / 1073741824.0);
 }
 
 void Load() {

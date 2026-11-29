@@ -188,6 +188,21 @@ hashes with the files on disk and reports which region needs regeneration.
 Pass the NTSC, output, Fr/Es/It PAL, and second PAL directories to
 `scripts/package-linux.sh <ntsc-build> <output> <pal-build> <pal-eu-build>`.
 
+For a Linux developer build with the debug menu (F9), pass `-DTCNYC_DEV_TOOLS=ON`;
+`scripts/package-linux.sh` refuses it. F8 is Windows-only; the `XBE_DEV_*` actions
+still run after their delays.
+
+Linux crash reports (`platform/linux/crash_linux.cpp`) log fatal signals, a
+watchdog report after 10 s without a presented frame, and a report on `SIGQUIT`.
+Reports are also saved as `CrashDumps/crash-*.txt` and `CrashDumps/hang-*.txt`
+beside `logs/tcnyc.log` so they survive restarting the game. Both the startup
+log and crash reports include the release version, region, build kind and ELF
+Build-ID (`readelf -n <build>/TrueCrimeNYC`). Host frames are logged as
+`TrueCrimeNYC+0x<offset>`. Release packages are stripped, so keep each
+release's unstripped build directories and decode a player's frames with
+`addr2line -f -C -e <build>/TrueCrimeNYC 0x<offset> ...`.
+Guest addresses in the same report match the Windows ones.
+
 With `BUILD_TESTING` enabled, build the tests and run
 `ctest --test-dir <build-directory> --output-on-failure`. The settings and release
 metadata tests run on both hosts. With Python available, the updater test creates

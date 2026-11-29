@@ -94,9 +94,12 @@ list(APPEND RT_SRC "${REPO}/sdk/runtime/app/game_files.cpp" "${REPO}/sdk/runtime
 
 file(GLOB GAME_SRC CONFIGURE_DEPENDS "${REPO}/src/*/*.cpp")
 list(FILTER GAME_SRC EXCLUDE REGEX "/linux/app_stub\\.cpp$|/linux/input_stub\\.cpp$|/linux/graphics_menu_stub\\.cpp$")
-# The developer debug tools (src/dev/) are Windows-only: they use the
-# Win32 key and window APIs and are never part of a Linux build.
-list(FILTER GAME_SRC EXCLUDE REGEX "/src/dev/")
+# Developer debug tools (src/dev/, the F9 menu): off unless a dev build asks.
+# scripts/package-linux.sh refuses executables built with them.
+option(TCNYC_DEV_TOOLS "Build the developer debug tools" OFF)
+if(NOT TCNYC_DEV_TOOLS)
+    list(FILTER GAME_SRC EXCLUDE REGEX "/src/dev/")
+endif()
 
 set(HOST
     "${CMAKE_CURRENT_SOURCE_DIR}/app_sdl.cpp"
@@ -105,7 +108,8 @@ set(HOST
     "${CMAKE_CURRENT_SOURCE_DIR}/backend_sw.cpp"
     "${REPO}/sdk/runtime/gpu/vulkan.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/backend_select.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/main_sdl.cpp")
+    "${CMAKE_CURRENT_SOURCE_DIR}/main_sdl.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/crash_linux.cpp")
 
 set(HARNESS
     "${REPO}/sdk/harness/reference_renderer.cpp")
@@ -154,6 +158,9 @@ target_include_directories(TrueCrimeNYC PRIVATE
     ${SDL3_INCLUDE_DIRS})
 
 target_compile_definitions(TrueCrimeNYC PRIVATE XBE_RAW_VERTICES=1 XBE_RENDER_THREAD=1)
+if(TCNYC_DEV_TOOLS)
+    target_compile_definitions(TrueCrimeNYC PRIVATE TCNYC_DEV_TOOLS=1)
+endif()
 if(TCNYC_PAL)
     target_compile_definitions(TrueCrimeNYC PRIVATE TCNYC_PAL=1)
     if(TCNYC_PAL_EU)
@@ -173,6 +180,16 @@ if(TARGET SDL3::SDL3-static)
 else()
     set(SDL3_TARGET SDL3::SDL3)
 endif()
+# The launcher window needs SDL's 2D renderer. An SDL3 built with SDL_RENDER=OFF links fine, and the game
+# itself runs, but the launcher fails on start with "SDL not built with rendering support".
+get_target_property(SDL3_LIBRARY_FILE ${SDL3_TARGET} LOCATION)
+if(SDL3_LIBRARY_FILE AND EXISTS "${SDL3_LIBRARY_FILE}")
+    file(STRINGS "${SDL3_LIBRARY_FILE}" SDL3_NO_RENDER REGEX "SDL not built with rendering support" LIMIT_COUNT 1)
+    if(SDL3_NO_RENDER)
+        message(FATAL_ERROR "${SDL3_LIBRARY_FILE} was built with SDL_RENDER=OFF, so the launcher cannot open. "
+                            "Use an SDL3 built with its renderer (SDL_RENDER=ON) and point SDL3_DIR at it.")
+    endif()
+endif()
 target_link_libraries(TrueCrimeNYC PRIVATE ${SDL3_TARGET} PkgConfig::VULKAN PkgConfig::SHADERC ffx_fsr3_vk pthread dl)
 set(TCNYC_DLSS_SDK "" CACHE PATH "NVIDIA DLSS SDK checkout for experimental Vulkan DLSS")
 if(TCNYC_DLSS_SDK)
@@ -188,7 +205,7 @@ if(TCNYC_DLSS_SDK)
         message(WARNING "TCNYC_DLSS_SDK is missing Vulkan headers or Linux libnvsdk_ngx.a")
     endif()
 endif()
-target_link_options(TrueCrimeNYC PRIVATE -static-libstdc++)
+target_link_options(TrueCrimeNYC PRIVATE -static-libstdc++ -Wl,--build-id=sha1)
 
 set(TCNYC_REPO "${REPO}")
 set(TCNYC_TEST_SDL "${SDL3_TARGET}")

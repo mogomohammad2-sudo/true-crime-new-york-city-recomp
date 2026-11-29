@@ -1,19 +1,12 @@
 include(CTest)
 if(BUILD_TESTING)
-    # generated guest headers: GEN on the Linux build, GAME_DIR on the Windows build
-    if(DEFINED GEN)
-        set(TCNYC_GEN_INCLUDE "${GEN}")
-    else()
-        set(TCNYC_GEN_INCLUDE "${TCNYC_REPO}/generated/${GAME_DIR}")
-    endif()
-
     add_executable(tcnyc_scene_nodes_test
         "${TCNYC_REPO}/tests/scene_nodes.cpp"
         "${TCNYC_REPO}/src/game/scene_nodes.cpp"
         "${TCNYC_REPO}/sdk/runtime/kernel/memory.cpp"
         "${TCNYC_REPO}/sdk/runtime/core/log.cpp")
     target_include_directories(tcnyc_scene_nodes_test PRIVATE
-        "${TCNYC_REPO}/src" "${TCNYC_REPO}/src/game" "${TCNYC_REPO}/sdk/runtime" "${TCNYC_GEN_INCLUDE}")
+        "${TCNYC_REPO}/src" "${TCNYC_REPO}/src/game" "${TCNYC_REPO}/sdk/runtime")
     if(TCNYC_PAL)
         target_compile_definitions(tcnyc_scene_nodes_test PRIVATE TCNYC_PAL=1)
         if(TCNYC_PAL_EU)
@@ -57,6 +50,22 @@ if(BUILD_TESTING)
     target_include_directories(tcnyc_crash_log_test PRIVATE "${TCNYC_REPO}/sdk/runtime")
     add_test(NAME crash_log COMMAND tcnyc_crash_log_test)
     set_tests_properties(crash_log PROPERTIES TIMEOUT 5)
+
+    if(UNIX AND NOT APPLE)
+        add_executable(tcnyc_linux_crash_test
+            "${TCNYC_REPO}/tests/linux_crash.cpp"
+            "${TCNYC_REPO}/platform/linux/crash_linux.cpp"
+            "${TCNYC_REPO}/sdk/runtime/core/log.cpp")
+        target_include_directories(tcnyc_linux_crash_test PRIVATE
+            "${TCNYC_REPO}/platform/linux"
+            "${TCNYC_REPO}/platform/linux/third_party"
+            "${TCNYC_REPO}/sdk/runtime")
+        target_compile_definitions(tcnyc_linux_crash_test PRIVATE TCNYC_VERSION="test")
+        target_link_options(tcnyc_linux_crash_test PRIVATE -Wl,--build-id=sha1)
+        target_link_libraries(tcnyc_linux_crash_test PRIVATE pthread dl)
+        add_test(NAME linux_crash COMMAND tcnyc_linux_crash_test)
+        set_tests_properties(linux_crash PROPERTIES TIMEOUT 15)
+    endif()
 
     add_executable(tcnyc_release_test "${TCNYC_REPO}/tests/release_metadata.cpp" "${TCNYC_REPO}/launcher/updater.cpp")
     target_include_directories(tcnyc_release_test PRIVATE "${TCNYC_REPO}/launcher" "${TCNYC_REPO}/sdk/runtime")

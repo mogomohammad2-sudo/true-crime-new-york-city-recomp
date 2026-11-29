@@ -14,6 +14,7 @@
 #include "app/app.h"
 #include "core/input.h"
 #include "core/log.h"
+#include "crash_linux.h"
 #include "gpu/backend.h"
 #include "image_symbols.h"
 #include "kernel/kernel.h"
@@ -40,6 +41,8 @@ void OnSignal(int) { g_quit = 1; }
 } // namespace
 
 int main(int argc, char** argv) {
+    linux_crash::BlockQuit();  // before any thread starts, so only the watchdog takes SIGQUIT
+    linux_crash::Install();    // catch crashes during launcher/ISO detection/handoff too
     if (const auto handled = launcher::Updater::HandleStartup(argc > 1 ? argv[1] : "")) return *handled;
     std::string location;  // the game's folder or its disc image; empty: assets beside the executable
     bool skip_launcher = false;
@@ -90,6 +93,7 @@ int main(int argc, char** argv) {
     std::string log_name = app::kGame.log;
     if (app::Instance() > 1) log_name += "-" + std::to_string(app::Instance());
     logx::Init(app::ExeDir() / "logs", log_name);
+    linux_crash::Install();
     app::Load();
     if (app::kGame.init) app::kGame.init();
     app::LogSystem();
@@ -170,6 +174,7 @@ int main(int argc, char** argv) {
         return 1;
     }
     LOGR("linux: booted, %s", game.dir.string().c_str());
+    linux_crash::StartWatchdog();
 
     bool running = true;
     while (running && !g_quit) {

@@ -20,6 +20,7 @@ static std::mutex g_mutex;
 // The thread inside the logger's lock: a crash on that thread must not wait for it.
 static std::atomic<std::thread::id> g_owner{};
 static std::atomic<bool> g_crash_mode{false};
+static thread_local FILE* g_crash_mirror = nullptr;
 static FILE* g_file = nullptr;
 static fs::path g_file_path;
 static std::string g_path;
@@ -85,6 +86,12 @@ const std::string& Path() { return g_path; }
 
 void EnterCrashMode() { g_crash_mode.store(true, std::memory_order_relaxed); }
 
+void SetCrashMirror(std::FILE* file) { g_crash_mirror = file; }
+
+void ClearCrashMirrorIf(std::FILE* expected) {
+    if (g_crash_mirror == expected) g_crash_mirror = nullptr;
+}
+
 void Write(Level lv, const char* fmt, ...) {
     static const bool env_verbose = DevEnv("XBE_VERBOSE") != nullptr;  // release: XBE_VERBOSE keeps every level
     if (!kVerbose && !env_verbose && lv < Level::Error) return;
@@ -105,6 +112,10 @@ void Write(Level lv, const char* fmt, ...) {
         if (g_file && have_lock) {
             std::fwrite(line, 1, size_t(n), g_file);
             if (lv >= Level::Warn) std::fflush(g_file);
+        }
+        if (FILE* mirror = g_crash_mirror) {
+            std::fwrite(line, 1, size_t(n), mirror);
+            std::fflush(mirror);
         }
         std::fwrite(line, 1, size_t(n), stderr);
     };

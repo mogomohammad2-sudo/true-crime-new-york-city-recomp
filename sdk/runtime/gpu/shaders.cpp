@@ -751,6 +751,20 @@ PixelKey MakePixelKey(const State& s, const TexInfo tex[4]) {
             k.rgb_in[3] = 0xCC200000;
             k.tex_modes &= ~(0x1Fu << 5);
         }
+        // TCNYC's DoubleConstAdd (0x3C80 -> outc.a = 1 - r0.a) and DoubleConstAddIgnoreAlpha
+        // (0x3480 -> outc.a = 1 - v0.a) render translucent reflective interior glass with
+        // blend = (ONE, SRC_ALPHA), but unlike DoubleConstBlend they forgot to premultiply
+        // r0.rgb by alpha in stage 2 (C = 0x20 = 1.0 instead of r0.a / v0.a). That adds 100%
+        // of the lit base color on top of (1 - alpha) * dst — turning transparent white-RGB
+        // glass (e.g. museum display cases with t0 = (255,255,255,0)) into solid blinding white.
+        const bool double_const_add =
+            d[53] == 0x11103 && d[54] == 0x21 && d[34] == 0xC4C80000 && d[35] == 0xC5C90000 &&
+            d[36] == 0xCDD120CC && d[47] == 0xC00 && d[8] == 0x33030C00 &&
+            (d[9] == 0x3C80 || d[9] == 0x3480);
+        if (double_const_add && SimpleState(s, kMBlendEnable) &&
+            SimpleState(s, kMSrcBlend) == 1 && SimpleState(s, kMDestBlend) == 0x302) {
+            k.rgb_in[2] = d[9] == 0x3C80 ? 0xCDD1DCCC : 0xCDD1D4CC;
+        }
         return k;
     }
     // the console's stages divide by q; a vertex program's q is its own
