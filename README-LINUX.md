@@ -44,9 +44,6 @@ The package also contains:
   `TrueCrimeNYC`; it starts the one that matches your disc.
 - `lib/libshaderc.so.1`: the bundled shader compiler, loaded from beside the
   executable.
-- SDL3: either linked into the executables (the normal release, so no system
-  SDL3 is required) or bundled as `lib/libSDL3.so.0`. Its 2D renderer is
-  enabled, which the launcher needs.
 - `README.md`, `README-LINUX.md`, `BUILD.txt` and `THIRD_PARTY.txt`.
 - `SHA256SUMS` and `UPDATE-PROTOCOL` for verifying update packages.
 - `LICENSES/XboxXBE-Recomp-LICENSE.txt` for the SDK, plus `LICENSES/imgui-LICENSE.txt`
@@ -133,9 +130,6 @@ cache is safe and only costs one slower start.
   (very slow). It is useful to check whether a problem is GPU-specific.
 - `SDL_VIDEODRIVER=wayland` or `SDL_VIDEODRIVER=x11` forces a video backend.
   Game Mode uses Wayland/gamescope.
-- "SDL not built with rendering support" means the launcher's SDL3 was built
-  with `SDL_RENDER=OFF`. Use the official package (SDL3 is linked or bundled
-  there with the renderer on), or rebuild with an SDL3 that has its renderer.
 - The log is the first place to look. Include `logs/tcnyc.log` when reporting a
   problem. The `vulkan:` lines name the GPU and the present mode.
 - "another release" means the game files do not match this build's XBE. There is no
@@ -143,35 +137,6 @@ cache is safe and only costs one slower start.
   run a mismatched release.
 - On a system without a Vulkan driver, install the distribution's Mesa Vulkan
   package (`mesa-vulkan-drivers`, `vulkan-radeon`, `vulkan-intel`, ...).
-
-### If the game crashes or freezes
-
-The game writes what it knows to its log and saves a dedicated report under
-`CrashDumps/` before it closes, so please attach both to the bug report, not
-only a description.
-
-1. Reproduce the crash or freeze once more.
-   - **Crash:** the log ends with `linux crash:` lines (the signal, registers,
-     host backtrace and the game's own call stack) and writes a timestamped
-     `CrashDumps/crash-*.txt` file.
-   - **Freeze:** leave the game frozen for **at least 15 seconds** before closing
-     it. After 10 seconds without a new frame it writes `linux threads:` lines
-     with every thread's call stack and saves `CrashDumps/hang-*.txt`. On a
-     desktop you can also ask for that report at any time from a terminal with
-     `pkill -QUIT TrueCrimeNYC`; the game keeps running.
-2. Close the game (on Steam Deck, press the **Steam** button and choose **Exit
-   game** if it is frozen).
-3. Find the game's folder: the one with the `TrueCrimeNYC` file in it. On Steam
-   Deck, switch to **Desktop Mode** (Steam button > Power > Switch to Desktop) and
-   open it in the Dolphin file manager.
-4. Attach to the report:
-   - `logs/tcnyc.log` (the log of the last run; start the game again only after
-     you have copied it, because the next run replaces it);
-   - the `CrashDumps` folder (`crash-*.txt` / `hang-*.txt` reports — these survive
-     restarting the game — plus any small `.bin` files with the game memory
-     around the crash);
-   - which release you run (the version in the launcher, e.g. `0.9.2-beta.5.1`),
-     and what you were doing (mission, race, menu).
 
 ## Licenses
 

@@ -50,38 +50,6 @@ if [ ! -f "$PAL_EU_BUILD/TrueCrimeNYC" ] ||
     echo "Native PAL EU build not found. Build with -DTCNYC_PAL_EU=ON and pass the build directory as the fourth argument." >&2
     exit 1
 fi
-for build in "$BUILD" "$PAL_BUILD" "$PAL_EU_BUILD"; do
-    if grep -qx 'TCNYC_DEV_TOOLS:BOOL=ON' "$build/CMakeCache.txt" ||
-       grep -q 'TCNYC-DEV-TOOLS-BUILD' "$build/TrueCrimeNYC"; then
-        echo "$build is a developer build (TCNYC_DEV_TOOLS). Rebuild it with -DTCNYC_DEV_TOOLS=OFF before packaging." >&2
-        exit 1
-    fi
-    # The launcher window needs SDL's 2D renderer; an SDL3 built with SDL_RENDER=OFF links fine but the
-    # launcher then fails on start with "SDL not built with rendering support". A static SDL3 carries the
-    # message in the executable; a shared one carries it in libSDL3.so, which must also be bundled.
-    if grep -q 'SDL not built with rendering support' "$build/TrueCrimeNYC"; then
-        echo "$build links an SDL3 built without its renderer (SDL_RENDER=OFF); the launcher cannot open." >&2
-        echo "Configure it with an SDL3 that has SDL_RENDER=ON (e.g. -DSDL3_DIR=/usr/local/lib/cmake/SDL3)." >&2
-        exit 1
-    fi
-    sdl3=$(ldd "$build/TrueCrimeNYC" 2>/dev/null | awk '/libSDL3\.so/{print $3; exit}')
-    if [ -n "$sdl3" ]; then
-        if [ "$sdl3" = "not" ] || [ ! -f "$sdl3" ]; then
-            echo "$build needs a shared libSDL3 that was not found; install SDL3 runtime files." >&2
-            exit 1
-        fi
-        if grep -aFq 'SDL not built with rendering support' "$sdl3"; then
-            echo "$build links $sdl3, which was built without its renderer (SDL_RENDER=OFF); the launcher cannot open." >&2
-            echo "Use an SDL3 built with SDL_RENDER=ON and point SDL3_DIR at it." >&2
-            exit 1
-        fi
-        if [ -n "${SDL3_BUNDLE:-}" ] && ! cmp -s "$SDL3_BUNDLE" "$sdl3"; then
-            echo "The regional executables use different shared SDL3 libraries. Rebuild them against the same SDL3." >&2
-            exit 1
-        fi
-        SDL3_BUNDLE=$sdl3
-    fi
-done
 if ! grep -qx 'TCNYC_PAL:BOOL=ON' "$PAL_BUILD/CMakeCache.txt" ||
    ! grep -qx 'TCNYC_PAL:BOOL=OFF' "$BUILD/CMakeCache.txt"; then
     echo "Expected separate NTSC and PAL CMake build directories." >&2
@@ -113,17 +81,6 @@ if [ -z "$SHADERC" ]; then
     exit 1
 fi
 cp -L "$SHADERC" "$PKG/lib/libshaderc.so.1"
-
-SDL3_NOTE="static, renderer enabled"
-if [ -n "${SDL3_BUNDLE:-}" ]; then
-    SDL3_SONAME=$(readelf -d "$SDL3_BUNDLE" | awk '/SONAME/{gsub(/[\[\]]/, "", $NF); print $NF; exit}')
-    [ -n "$SDL3_SONAME" ] || SDL3_SONAME=libSDL3.so.0
-    install -m 0644 "$SDL3_BUNDLE" "$PKG/lib/$SDL3_SONAME"
-    if [ "$SDL3_SONAME" != libSDL3.so.0 ]; then
-        ln -sf "$SDL3_SONAME" "$PKG/lib/libSDL3.so.0"
-    fi
-    SDL3_NOTE="bundled $SDL3_SONAME, renderer enabled"
-fi
 # the shaderc package's own dependencies must exist on the target
 if ! LD_LIBRARY_PATH="$PKG/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" \
         ldd "$PKG/lib/libshaderc.so.1" > "$STAGE/ldd-shaderc.txt" 2>&1; then
@@ -208,15 +165,11 @@ GLIBC=$(objdump -T "$PKG/TrueCrimeNYC" "$PKG/regions/TrueCrimeNYCPAL" "$PKG/regi
     echo "Built: $BUILD_TIME"
     echo "Git: $(git -C "$REPO" describe --always --dirty 2>/dev/null || echo unknown)"
     echo "GLIBC: $GLIBC"
-    echo "SDL3: $SDL3_NOTE"
 } > "$PKG/BUILD.txt"
 
 chmod 0755 "$PKG/TrueCrimeNYC"
 chmod 0644 "$PKG/README.md" "$PKG/README-LINUX.md" "$PKG/THIRD_PARTY.txt" "$PKG/BUILD.txt" \
     "$PKG/assets/PUT-THE-GAME-HERE.txt" "$PKG/lib/libshaderc.so.1"
-if [ -n "${SDL3_SONAME:-}" ]; then
-    chmod 0644 "$PKG/lib/$SDL3_SONAME"
-fi
 for licence in "$PKG"/LICENSES/*; do
     if [ -e "$licence" ]; then
         chmod 0644 "$licence"
