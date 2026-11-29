@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.9.2.5.2 - Beta 5.2 (2026-11-29)
+
+- Fixed a crash during the Chelsea street race caused by a scene node referencing a freed object.
+- Fixed HUD icons that could disappear or display placeholders.
+- Fixed bright skyline silhouettes during district transitions and over-bright reflections on interior glass.
+- Corrected the direction pedestrians dodge when a vehicle approaches a curb.
+- Added Linux crash reports with build IDs and thread backtraces, plus automatic hang reports.
+  You can also request a hang report with `SIGQUIT`.
+- Added street race selection to the **F9** menu in developer builds.
+
 ## 0.9.2.5.1 - Beta 5.1 (2026-11-23)
 
 - **Audio is louder in game: turn your volume down once after updating.** Cutscenes and the intro video no longer
