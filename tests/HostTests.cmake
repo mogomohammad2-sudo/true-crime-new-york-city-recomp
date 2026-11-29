@@ -1,5 +1,27 @@
 include(CTest)
 if(BUILD_TESTING)
+    # generated guest headers: GEN on the Linux build, GAME_DIR on the Windows build
+    if(DEFINED GEN)
+        set(TCNYC_GEN_INCLUDE "${GEN}")
+    else()
+        set(TCNYC_GEN_INCLUDE "${TCNYC_REPO}/generated/${GAME_DIR}")
+    endif()
+
+    add_executable(tcnyc_scene_nodes_test
+        "${TCNYC_REPO}/tests/scene_nodes.cpp"
+        "${TCNYC_REPO}/src/game/scene_nodes.cpp"
+        "${TCNYC_REPO}/sdk/runtime/kernel/memory.cpp"
+        "${TCNYC_REPO}/sdk/runtime/core/log.cpp")
+    target_include_directories(tcnyc_scene_nodes_test PRIVATE
+        "${TCNYC_REPO}/src" "${TCNYC_REPO}/src/game" "${TCNYC_REPO}/sdk/runtime" "${TCNYC_GEN_INCLUDE}")
+    if(TCNYC_PAL)
+        target_compile_definitions(tcnyc_scene_nodes_test PRIVATE TCNYC_PAL=1)
+        if(TCNYC_PAL_EU)
+            target_compile_definitions(tcnyc_scene_nodes_test PRIVATE TCNYC_PAL_EU=1)
+        endif()
+    endif()
+    add_test(NAME scene_nodes COMMAND tcnyc_scene_nodes_test)
+
     add_executable(tcnyc_rep_stos_test "${TCNYC_REPO}/tests/rep_stos.cpp")
     target_include_directories(tcnyc_rep_stos_test PRIVATE "${TCNYC_REPO}/sdk/runtime")
     add_test(NAME rep_stos COMMAND tcnyc_rep_stos_test)

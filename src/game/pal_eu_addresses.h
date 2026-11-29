@@ -275,6 +275,9 @@ constexpr uint32_t TC_ADDR(uint32_t usa) {
 #define __imp__sub_000703D0 __imp__sub_000704F0
 #define sub_00074600 sub_00074720
 #define __imp__sub_00074600 __imp__sub_00074720
+// child scene node constructor (scene_nodes.cpp hook; not part of the generated table)
+#define sub_000746B0 sub_000747D0
+#define __imp__sub_000746B0 __imp__sub_000747D0
 #define sub_0007D820 sub_0007D940
 #define __imp__sub_0007D820 __imp__sub_0007D940
 #define sub_0007DA50 sub_0007DB70

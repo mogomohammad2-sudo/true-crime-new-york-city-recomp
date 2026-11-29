@@ -46,6 +46,10 @@ uint32_t AllocContiguous(uint32_t size, uint32_t lowest, uint32_t highest, uint3
 void FreeContiguous(uint32_t va);
 using FreeCallback = void (*)(uint32_t va, uint32_t size);
 void SetFreeCallback(FreeCallback cb);
+// Called before a guest range is decommitted, while its pages are still readable. Used to drop guest pointers
+// into the range (the scene graph's child nodes keep one to their record). Must not allocate guest memory.
+using PreFreeCallback = void (*)(uint32_t va, uint32_t size);
+void SetPreFreeCallback(PreFreeCallback cb);
 uint32_t AllocationSize(uint32_t va);  // any allocator, 0 if unknown
 uint64_t AllocationSizeMisses();       // lookups that missed the per-thread cache (perf log)
 uint64_t LayoutChanges();              // allocations and frees that invalidated every cache (perf log)

@@ -123,11 +123,20 @@ struct FreedRange {
     uint32_t size;
 };
 std::vector<FreedRange> g_freed;
+int g_pre_free_calls = 0;
+bool g_pre_free_readable = false;
 
 void OnTestFree(uint32_t va, uint32_t size) {
     g_freed.push_back({va, size});
     // Must not deadlock with mem::g_lock if the callback queries allocator state.
     (void)mem::AllocationSize(va);
+}
+
+void OnTestPreFree(uint32_t va, uint32_t size) {
+    g_pre_free_calls++;
+    // The range must still be readable when this runs; scene_nodes reads the records here.
+    g_pre_free_readable = kernel::g_base && size >= 4 && mem::IsCommitted(va) &&
+                          *reinterpret_cast<const uint32_t*>(kernel::g_base + va) == 0x5A5A1234u;
 }
 
 void TestMemoryFreeCallback() {
@@ -138,6 +147,7 @@ void TestMemoryFreeCallback() {
     }
     kernel::g_base = mem::Base();
     mem::SetFreeCallback(OnTestFree);
+    mem::SetPreFreeCallback(OnTestPreFree);
 
     g_freed.clear();
     const uint32_t contig = mem::AllocContiguous(0x4000u, 0, 0xFFFFFFFFu, 0x1000u);
@@ -158,6 +168,21 @@ void TestMemoryFreeCallback() {
     ExpectTrue(g_freed.size() == 1 && g_freed[0].va == vbase && g_freed[0].size == vsize,
                "free_virtual_callback");
 
+    // The pre-free callback must run before the pages go away, while their contents are still readable.
+    uint32_t pbase = 0, psize = 0x8000u;
+    ExpectEqU32(mem::AllocateVirtual(pbase, psize, mem::kMemReserve | mem::kMemCommit, 4), 0u,
+                "alloc_virtual_pre_free");
+    *reinterpret_cast<uint32_t*>(kernel::g_base + pbase) = 0x5A5A1234u;
+    g_pre_free_calls = 0;
+    g_pre_free_readable = false;
+    uint32_t dbase = pbase, dsize = 0x4000u;
+    ExpectEqU32(mem::FreeVirtual(dbase, dsize, mem::kMemDecommit), 0u, "decommit_virtual");
+    ExpectTrue(g_pre_free_calls == 1 && g_pre_free_readable, "pre_free_readable_before_decommit");
+    ExpectTrue(!mem::IsCommitted(pbase), "pre_free_page_decommitted");
+    uint32_t rel_base2 = pbase, rel_size2 = 0;
+    (void)mem::FreeVirtual(rel_base2, rel_size2, mem::kMemRelease);
+
+    mem::SetPreFreeCallback(nullptr);
     mem::SetFreeCallback(nullptr);
 }
 

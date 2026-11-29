@@ -32,8 +32,10 @@ static std::atomic<uint64_t> g_layout{1};
 static void LayoutChanged() { g_layout.fetch_add(1, std::memory_order_release); }
 static std::atomic<uint64_t> g_alloc_size_misses{0};  // XBE_PERF's AllocationSize cache misses
 static std::atomic<FreeCallback> g_free_cb{nullptr};
+static std::atomic<PreFreeCallback> g_pre_free_cb{nullptr};
 
 void SetFreeCallback(FreeCallback cb) { g_free_cb.store(cb, std::memory_order_release); }
+void SetPreFreeCallback(PreFreeCallback cb) { g_pre_free_cb.store(cb, std::memory_order_release); }
 
 uint8_t* Base() { return g_base; }
 
@@ -189,6 +191,8 @@ void Decommit(uint32_t va, uint32_t size) {
     uint64_t end = (uint64_t(va) + size + kPage - 1) & ~uint64_t(kPage - 1);
     if (end > (1ull << 32) || OverlapsPhysical(va, end)) return;
     std::lock_guard<std::recursive_mutex> lock(g_lock);
+    // still readable: let guest objects drop pointers into the range before the pages go away
+    if (auto cb = g_pre_free_cb.load(std::memory_order_acquire)) cb(first, uint32_t(end - first));
     RecordFree(va, size);
 #ifdef _WIN32
     if (!VirtualFree(g_base + first, size_t(end - first), MEM_DECOMMIT)) return;
