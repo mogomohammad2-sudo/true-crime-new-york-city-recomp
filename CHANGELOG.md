@@ -5,6 +5,7 @@
 - Fixed a crash during long free-roam sessions at high **Pedestrian limit** and **Traffic density**. The shared
   character-model pools could fill, causing a scripted vehicle request to dereference a missing body or head.
   The game now reclaims unused models when possible and retries queued requests when a model cannot be loaded.
+- Fixed a world-reset crash when a scene node straddled a page boundary and part of it had already been freed.
 
 ## 0.9.2.5.2 - Beta 5.2 (2026-11-29)
 

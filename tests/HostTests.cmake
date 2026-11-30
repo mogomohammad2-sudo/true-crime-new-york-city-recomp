@@ -26,8 +26,18 @@ if(BUILD_TESTING)
 
     add_executable(tcnyc_traffic_models_test "${TCNYC_REPO}/tests/traffic_models.cpp"
         "${TCNYC_REPO}/src/game/traffic_trace.cpp")
-    target_include_directories(tcnyc_traffic_models_test PRIVATE "${TCNYC_REPO}/sdk/runtime")
     add_test(NAME traffic_models COMMAND tcnyc_traffic_models_test)
+
+    add_executable(tcnyc_scene_nodes_test "${TCNYC_REPO}/tests/scene_nodes.cpp"
+        "${TCNYC_REPO}/src/game/scene_nodes.cpp"
+        "${TCNYC_REPO}/sdk/runtime/kernel/memory.cpp"
+        "${TCNYC_REPO}/sdk/runtime/core/log.cpp")
+    add_test(NAME scene_nodes COMMAND tcnyc_scene_nodes_test)
+    foreach(test_target tcnyc_traffic_models_test tcnyc_scene_nodes_test)
+        target_include_directories(${test_target} PRIVATE "${TCNYC_REPO}/src/game" "${TCNYC_REPO}/sdk/runtime")
+        target_compile_definitions(${test_target} PRIVATE
+            TCNYC_PAL=$<BOOL:${TCNYC_PAL}> TCNYC_PAL_EU=$<BOOL:${TCNYC_PAL_EU}>)
+    endforeach()
 
     add_executable(tcnyc_crash_log_test "${TCNYC_REPO}/tests/crash_log.cpp")
     target_include_directories(tcnyc_crash_log_test PRIVATE "${TCNYC_REPO}/sdk/runtime")

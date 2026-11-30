@@ -1,3 +1,4 @@
+#include "game_addresses.h"
 #include "kernel/kernel.h"
 
 #include <algorithm>
@@ -9,7 +10,7 @@ X86_EXTERN_FUNC(sub_0007DBD0);
 X86_EXTERN_FUNC(sub_0001E370);
 
 namespace {
-constexpr uint32_t kWorldPtr = 0x360E00;
+constexpr uint32_t kWorldPtr = TC_ADDR(0x360E00);
 constexpr uint32_t kWorld = 0x1000;
 constexpr uint32_t kRecords = kWorld + 0x27A0;
 constexpr uint32_t kBodies = kWorld + 0x28E0;
@@ -68,7 +69,7 @@ void Add() {
     X86Context ctx{};
     ctx.ecx = kWorld;
     ctx.esp = kStack;
-    const uint32_t words[] = {0x1E492, kTarget, 18, kBodyName, kHeadName, kBodyKey, kHeadKey, 6, 1};
+    const uint32_t words[] = {TC_ADDR(0x1E492), kTarget, 18, kBodyName, kHeadName, kBodyKey, kHeadKey, 6, 1};
     for (uint32_t i = 0; i < 9; ++i) X86_MEM32(kStack + i * 4) = words[i];
     sub_0007DBD0(ctx, base);
     Expect(ctx.esp == kStack + 36, "add must pop all eight arguments and its return address");
@@ -77,7 +78,7 @@ void Add() {
 
 namespace kernel {
 uint32_t CallGuest(X86Context &ctx, uint32_t fn, const uint32_t *args, size_t count) {
-    if (fn == 0x83240) {
+    if (fn == TC_ADDR(0x83240)) {
         Expect(count == 2 && args[0] == 0 && args[1] == 1, "unexpected guest clear arguments");
         const uint32_t record = ctx.ecx;
         const uint32_t index = (record - kRecords) / 0x14;
@@ -96,16 +97,16 @@ uint32_t CallGuest(X86Context &ctx, uint32_t fn, const uint32_t *args, size_t co
         X86_MEM16(record) = 0;
         return 1;
     }
-    if (fn == 0xDBDE0) {
-        Expect(ctx.ecx == 0x374938 && count == 2 && args[0] == 0x1C && args[1] == 0,
+    if (fn == TC_ADDR(0xDBDE0)) {
+        Expect(ctx.ecx == TC_ADDR(0x37493C) - 4 && count == 2 && args[0] == 0x1C && args[1] == 0,
                "unexpected body asset release arguments");
         ++releases;
         return 0;
     }
 
-    const bool body = fn == 0x7D780 || fn == 0x7D820;
-    const bool load = fn == 0x7D820 || fn == 0x7DA50;
-    Expect(body || fn == 0x7D9B0 || fn == 0x7DA50, "unexpected guest function");
+    const bool body = fn == TC_ADDR(0x7D780) || fn == TC_ADDR(0x7D820);
+    const bool load = fn == TC_ADDR(0x7D820) || fn == TC_ADDR(0x7DA50);
+    Expect(body || fn == TC_ADDR(0x7D9B0) || fn == TC_ADDR(0x7DA50), "unexpected guest function");
     Expect(ctx.ecx == kWorld && count == 3 && args[0] == (body ? kBodyKey : kHeadKey) &&
            args[1] == (body ? kBodyName : kHeadName) && args[2] == uint32_t(load),
            "model lookup or load used the wrong guest arguments");
