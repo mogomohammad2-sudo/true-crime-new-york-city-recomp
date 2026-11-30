@@ -24,6 +24,11 @@ if(BUILD_TESTING)
     target_include_directories(tcnyc_guest_format_test PRIVATE "${TCNYC_REPO}/sdk/runtime")
     add_test(NAME guest_format COMMAND tcnyc_guest_format_test)
 
+    add_executable(tcnyc_traffic_models_test "${TCNYC_REPO}/tests/traffic_models.cpp"
+        "${TCNYC_REPO}/src/game/traffic_trace.cpp")
+    target_include_directories(tcnyc_traffic_models_test PRIVATE "${TCNYC_REPO}/sdk/runtime")
+    add_test(NAME traffic_models COMMAND tcnyc_traffic_models_test)
+
     add_executable(tcnyc_crash_log_test "${TCNYC_REPO}/tests/crash_log.cpp")
     target_include_directories(tcnyc_crash_log_test PRIVATE "${TCNYC_REPO}/sdk/runtime")
     add_test(NAME crash_log COMMAND tcnyc_crash_log_test)

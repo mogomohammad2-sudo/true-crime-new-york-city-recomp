@@ -1,13 +1,13 @@
 #include "game_addresses.h"
 #include "core/dev_env.h"
-// Read-only vehicle spawn diagnostics for investigating the Xbox Copland bug.
+// Vehicle spawn diagnostics and shared character-model loading fixes.
 #include <algorithm>
-#include <cstdint>
-#include <cstdlib>
 #include <array>
+#include <bit>
+#include <cstdint>
 
 #include "core/log.h"
-#include "xdk/hle.h"
+#include "kernel/kernel.h"
 
 namespace {
 
@@ -15,6 +15,13 @@ constexpr uint32_t kWorld = TC_ADDR(0x360E00);
 constexpr uint32_t kTrafficRefs = 0x2660;
 constexpr uint32_t kTrafficRefStride = 0x14;
 constexpr uint32_t kTrafficRefCount = 16;
+constexpr uint32_t kModelRecords = 0x27A0;
+constexpr uint32_t kBodyModels = 0x28E0;
+constexpr uint32_t kHeadModels = 0x2958;
+constexpr uint32_t kBodySlots = 10;
+constexpr uint32_t kHeadSlots = 16;
+constexpr uint32_t kModelSlotBytes = 0xC;
+constexpr uint32_t kAssetManager = TC_ADDR(0x37493C) - 4;
 
 bool TraceEnabled() {
     static const bool enabled = DevEnv("XBE_TRACE_TRAFFIC") != nullptr;
@@ -143,7 +150,7 @@ void TraceModelPick(uint8_t *base, uint32_t world, uint32_t category, int result
     std::array<ModelEntry, kTrafficRefCount> table;
     uint32_t usable = 0;
     for (uint32_t i = 0; i < table.size(); ++i) {
-        const uint32_t entry = world + 0x27A0 + i * kTrafficRefStride;
+        const uint32_t entry = world + kModelRecords + i * kTrafficRefStride;
         auto &m = table[i];
         m.slot = int8_t(X86_MEM8(entry + 2));
         m.flags = int(X86_MEM16(entry));
@@ -166,6 +173,115 @@ void TraceModelPick(uint8_t *base, uint32_t world, uint32_t category, int result
     previous_usable = usable;
     previous_category = category;
     previous = table;
+}
+
+// The model pools store record ownership as bitmasks. A shared slot is
+// reclaimable only when every owning record can be cleared.
+uint32_t ReclaimableOwners(uint8_t *base, uint32_t table, uint32_t count, uint32_t eligible) {
+    uint32_t best = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        const uint32_t slot = table + i * kModelSlotBytes;
+        if (int8_t(X86_MEM8(slot)) < 0) continue;
+        const uint32_t owners = X86_MEM32(slot + 4);
+        if (owners && (owners & eligible) == owners &&
+            (!best || std::popcount(owners) < std::popcount(best))) {
+            best = owners;
+        }
+    }
+    return best;
+}
+
+bool HasFreeSlot(uint8_t *base, uint32_t table, uint32_t count) {
+    for (uint32_t i = 0; i < count; ++i) {
+        if (int8_t(X86_MEM8(table + i * kModelSlotBytes)) < 0) return true;
+    }
+    return false;
+}
+
+struct ModelRequest {
+    uint32_t key;
+    uint32_t name;
+};
+
+bool MakeModelRoom(X86Context &ctx, uint8_t *base, uint32_t world, uint32_t index,
+                   const ModelRequest &body, const ModelRequest &head) {
+    const uint32_t bodies = world + kBodyModels;
+    const uint32_t heads = world + kHeadModels;
+    const bool body_free = HasFreeSlot(base, bodies, kBodySlots);
+    const bool head_free = HasFreeSlot(base, heads, kHeadSlots);
+    if (body_free && head_free) return true;
+
+    // Use the same lookups as the loaders. They match by name hash or model
+    // key and reject descriptors in incompatible states.
+    ctx.ecx = world;
+    const bool need_body = !body_free && !kernel::CallGuest(ctx, TC_ADDR(0x7D780), {body.key, body.name, 0u});
+    ctx.ecx = world;
+    const bool need_head = !head_free && !kernel::CallGuest(ctx, TC_ADDR(0x7D9B0), {head.key, head.name, 0u});
+    if (!need_body && !need_head) return true;
+
+    uint32_t eligible = 0;
+    for (uint32_t i = 0; i < kTrafficRefCount; ++i) {
+        const uint32_t record = world + kModelRecords + i * kTrafficRefStride;
+        // Require the rotation flag (0x002) and exclude standalone (0x001),
+        // unloading (0x100), and script-reserved (0x200) records.
+        if (i != index && (X86_MEM16(record) & 0x303u) == 0x002u &&
+            int8_t(X86_MEM8(record + 2)) >= 0 && int16_t(X86_MEM16(record + 0xC)) > 0 &&
+            X86_MEM32(record + 0x10) == 0) {
+            eligible |= 1u << i;
+        }
+    }
+    const uint32_t body_owners = need_body ? ReclaimableOwners(base, bodies, kBodySlots, eligible) : 0;
+    const uint32_t head_owners = need_head ? ReclaimableOwners(base, heads, kHeadSlots, eligible) : 0;
+    if ((need_body && !body_owners) || (need_head && !head_owners)) return false;
+
+    const uint32_t evict = body_owners | head_owners;
+    for (uint32_t i = 0; i < kTrafficRefCount; ++i) {
+        if (!(evict & (1u << i))) continue;
+        const uint32_t record = world + kModelRecords + i * kTrafficRefStride;
+        X86_MEM16(record) |= 0x0108u;  // Same flags as the game's rotation at 0x875AC.
+        ctx.ecx = record;
+        kernel::CallGuest(ctx, TC_ADDR(0x83240), {0u, 1u});
+    }
+    return true;
+}
+
+bool AddModelRecord(X86Context &ctx, uint8_t *base, uint32_t world, uint32_t index) {
+    const uint32_t args = ctx.esp;
+    const uint32_t load_mode = X86_MEM32(args + 0x20);
+    const ModelRequest body{X86_MEM32(args + 0x14), X86_MEM32(args + 0xC)};
+    const ModelRequest head{X86_MEM32(args + 0x18), X86_MEM32(args + 0x10)};
+    // The guest clear routine derives its record index from the global world.
+    if (world == X86_MEM32(kWorld) && !MakeModelRoom(ctx, base, world, index, body, head)) return false;
+
+    ctx.ecx = world;
+    const uint32_t body_slot = kernel::CallGuest(ctx, TC_ADDR(0x7D820), {body.key, body.name, load_mode});
+    if (!body_slot) return false;
+    ctx.ecx = world;
+    const uint32_t head_slot = kernel::CallGuest(ctx, TC_ADDR(0x7DA50), {head.key, head.name, load_mode});
+    if (!head_slot) {
+        // Release an unreferenced body loaded for this request, as the clear
+        // routine does when the last owner leaves. Leave shared bodies in place.
+        if (!X86_MEM32(body_slot + 4)) {
+            ctx.ecx = kAssetManager;
+            kernel::CallGuest(ctx, TC_ADDR(0xDBDE0), {uint32_t(X86_MEM8(body_slot)) + 0x1Cu, 0u});
+            X86_MEM8(body_slot) = 0xFF;
+        }
+        return false;
+    }
+
+    // Publish the same record and ownership fields as 0x7DBD0 once both
+    // loaders have returned valid slots.
+    const uint32_t record = world + kModelRecords + index * kTrafficRefStride;
+    X86_MEM8(record) |= 0x04;
+    X86_MEM8(record + 2) = uint8_t((body_slot - world - kBodyModels) / kModelSlotBytes);
+    X86_MEM32(record + 4) = 1u << ((head_slot - world - kHeadModels) / kModelSlotBytes);
+    X86_MEM32(record + 8) = X86_MEM32(args + 8);
+    X86_MEM16(record + 0xC) = X86_MEM16(args + 0x1C);
+    X86_MEM32(body_slot + 4) |= 1u << index;
+    X86_MEM32(head_slot + 4) |= 1u << index;
+    X86_MEM32(body_slot + 8) = body.key;
+    X86_MEM32(head_slot + 8) = head.key;
+    return true;
 }
 
 } // namespace
@@ -211,15 +327,16 @@ X86_FUNC(sub_00014170) {
 // model records by re-adding them with weight 0. That overwrites the zone
 // profile's civilian weights, so the availability mask no longer matches the
 // civilian traffic refs and only police can spawn (the "Copland" state).
-X86_EXTERN_FUNC(__imp__sub_0007DBD0);
 X86_FUNC(sub_0007DBD0) {
-    const bool trace = TraceEnabled();
     const uint32_t caller = X86_MEM32(ctx.esp);
-    const int index = int32_t(X86_MEM32(ctx.esp + 4));
-    __imp__sub_0007DBD0(ctx, base);
-    const uint32_t world = X86_MEM32(kWorld);
-    if (!world || index < 0 || index >= int(kTrafficRefCount)) return;
-    const uint32_t entry = world + 0x27A0 + uint32_t(index) * kTrafficRefStride;
+    const uint32_t index = X86_MEM32(ctx.esp + 4);
+    const uint32_t world = ctx.ecx;
+    const bool added = world && index < kTrafficRefCount && AddModelRecord(ctx, base, world, index);
+    ctx.esp += 4 + 0x20;  // The guest routine returns with ret 0x20 on every path.
+    ctx.eax = added ? index : 0;
+    if (!added || world != X86_MEM32(kWorld)) return;
+
+    const uint32_t entry = world + kModelRecords + index * kTrafficRefStride;
     // The scripted/random-crime vehicle queue reserves a model record at
     // weight 0. Left at 0, the availability mask no longer matches the
     // civilian refs and only police can spawn (the "Copland" state). The
@@ -239,10 +356,28 @@ X86_FUNC(sub_0007DBD0) {
             break;
         }
     }
-    if (!trace) return;
-    LOGR("traffic: add caller=%08X index=%d slot=%d flags=%04X weight=%d used=%d", caller, index,
+    if (!TraceEnabled()) return;
+    LOGR("traffic: add caller=%08X index=%u slot=%d flags=%04X weight=%d used=%d", caller, index,
          int8_t(X86_MEM8(entry + 2)), X86_MEM16(entry), int16_t(X86_MEM16(entry + 0xC)),
          int32_t(X86_MEM32(entry + 0x10)));
+}
+
+// The scripted queue moves an add to state 3, where it waits for an existing
+// model to finish loading. An empty record cannot become ready in that state.
+X86_EXTERN_FUNC(__imp__sub_0001E370);
+X86_FUNC(sub_0001E370) {
+    const uint32_t queue = ctx.ecx;
+    __imp__sub_0001E370(ctx, base);
+    const uint32_t world = X86_MEM32(kWorld);
+    if (!world) return;
+    for (uint32_t i = 0; i < kTrafficRefCount; ++i) {
+        const uint32_t request = queue + 8 + i * 0x20;
+        if (X86_MEM32(request + 4) != 3) continue;
+        const uint32_t index = X86_MEM32(request);
+        if (index >= kTrafficRefCount) continue;
+        const uint32_t record = world + kModelRecords + index * kTrafficRefStride;
+        if (int8_t(X86_MEM8(record + 2)) < 0) X86_MEM32(request + 4) = 2;
+    }
 }
 
 // 0x83240 removes/clears one model record.
@@ -253,8 +388,8 @@ X86_FUNC(sub_00083240) {
     const uint32_t entry = ctx.ecx;
     const uint32_t world = X86_MEM32(kWorld);
     int index = -1;
-    if (world && entry >= world + 0x27A0 && entry < world + 0x27A0 + kTrafficRefCount * kTrafficRefStride)
-        index = int((entry - world - 0x27A0) / kTrafficRefStride);
+    if (world && entry >= world + kModelRecords && entry < world + kModelRecords + kTrafficRefCount * kTrafficRefStride)
+        index = int((entry - world - kModelRecords) / kTrafficRefStride);
     LOGR("traffic: clear caller=%08X index=%d slot=%d flags=%04X weight=%d used=%d", caller, index,
          int8_t(X86_MEM8(entry + 2)), X86_MEM16(entry), int16_t(X86_MEM16(entry + 0xC)),
          int32_t(X86_MEM32(entry + 0x10)));

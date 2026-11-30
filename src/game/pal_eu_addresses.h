@@ -193,6 +193,12 @@ constexpr uint32_t TC_ADDR(uint32_t usa) {
         case 0x00018E46u: return 0x00018E66u;  // 0x15420 return in the 0x18C80 spawn check
         case 0x0001C8A0u: return 0x0001C8C0u;
         case 0x0001CE10u: return 0x0001CE30u;
+        case 0x0007D780u: return 0x0007D8A0u;
+        case 0x0007D820u: return 0x0007D940u;
+        case 0x0007D9B0u: return 0x0007DAD0u;
+        case 0x0007DA50u: return 0x0007DB70u;
+        case 0x00083240u: return 0x00083360u;
+        case 0x000DBDE0u: return 0x000DC2B0u;
         case 0x0001E370u: return 0x0001E390u;
         case 0x000C15AEu: return 0x000C195Eu;  // 0xAFF30 return after the Music Player list build
         case 0x00081CC0u: return 0x00081DE0u;
@@ -282,6 +288,8 @@ constexpr uint32_t TC_ADDR(uint32_t usa) {
 // child scene node constructor (scene_nodes.cpp hook; not part of the generated table)
 #define sub_000746B0 sub_000747D0
 #define __imp__sub_000746B0 __imp__sub_000747D0
+#define sub_0001E370 sub_0001E390
+#define __imp__sub_0001E370 __imp__sub_0001E390
 #define sub_0007D820 sub_0007D940
 #define __imp__sub_0007D820 __imp__sub_0007D940
 #define sub_0007DA50 sub_0007DB70
