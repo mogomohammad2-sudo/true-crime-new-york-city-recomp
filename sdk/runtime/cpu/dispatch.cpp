@@ -24,11 +24,6 @@
 #include "cpu/x86_ops.h"
 #include "kernel/kernel.h"
 
-#ifdef _WIN32
-#include <intrin.h>
-#else
-#include <x86intrin.h>
-#endif
 
 #ifdef _WIN32
 // the C runtime functions the game code DLL calls, passed on to the DLLs that have them
