@@ -14,11 +14,11 @@ This audit is based on the source currently present in this repository. It is no
 ### Confirmed blockers
 
 1. `sdk/runtime/app/game_code.cpp` is Windows-only: it includes Windows/XInput headers, invokes `x86_64-pc-windows-msvc` Clang, uses `lld-link`, creates a DLL, and calls x86 CPUID/XGETBV intrinsics. Android needs a new build-at-first-launch path or build-time-generated ARM64 code.
-2. `sdk/runtime/cpu/dispatch.cpp` includes `<x86intrin.h>` on every non-Windows build. Its RDTSC/CPUID implementation must be separated from guest emulation and replaced with Android/ARM64-safe implementations.
+2. `sdk/runtime/cpu/dispatch.cpp` included `<x86intrin.h>` on every non-Windows build even though the current dispatcher implements the guest RDTSC/CPUID responses in portable C++. The unused x86-only include has now been removed; the dispatcher itself is included in the NDK compile probe.
 3. `sdk/cmake/XbeRecomp.cmake` and the root CMake project configure a Windows/MSVC-oriented toolchain and package compiler files such as `clang.exe` and `lld-link.exe`. This cannot be reused as an Android app build.
 4. `platform/linux/CMakeLists.txt` explicitly applies `-march=x86-64-v2`; the Linux executable is not an ARM64 binary.
 5. The Linux host includes desktop crash handling, settings, launcher, SDL windowing, and POSIX process assumptions. An Android SDL activity/lifecycle and storage integration are still required.
-6. The Vulkan backend contains Linux-specific diagnostic/profiling headers and Windows-specific surface code. Android surface creation and unsupported diagnostics must be isolated.
+6. The Vulkan backend contains Linux/x86-specific sampling code (`REG_RIP`, `REG_RBP`, `ucontext`, `link.h`) and Windows-specific surface code. The sampling profiler is now disabled on Android and the x86-only headers are excluded there; Android surface creation and any remaining unsupported diagnostics must still be isolated.
 7. The existing game-data validation and runtime compilation flow is tied to Windows DLLs. Android needs an ARM64 shared-library or static-link equivalent while preserving the exact XBE hash check.
 
 ## First automated milestone
