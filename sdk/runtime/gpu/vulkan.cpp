@@ -48,10 +48,12 @@
 #include <unistd.h>
 #include <signal.h>
 #include <time.h>
-#include <ucontext.h>
 #include <sys/resource.h>
 #include <sys/syscall.h>
+#if !defined(__ANDROID__)
+#include <ucontext.h>
 #include <link.h>
+#endif
 #include <vulkan/vulkan.h>
 #else
 #ifndef WIN32_LEAN_AND_MEAN
@@ -213,7 +215,7 @@ struct ScopeTimer {
 // every 10 s, for addr2line on an unstripped copy of the same build. Unlike per-step timers it costs a few
 // samples a frame, so it does not distort what it measures.
 namespace sampler {
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__ANDROID__)
 // The sampler is the Linux SIGPROF/CPU-clock profiler below; Windows keeps the no-op (the title sampler is
 // Linux-only too).
 uintptr_t g_base = 0;
