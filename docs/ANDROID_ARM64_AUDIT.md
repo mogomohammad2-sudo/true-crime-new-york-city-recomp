@@ -25,7 +25,7 @@ This audit is based on the source currently present in this repository. It is no
 
 `platform/android/arm64_probe.cpp` is a compile-only test of the guest CPU state, helpers, and representative generated-code style. The workflow `.github/workflows/android-arm64-probe.yml` builds it with the Android NDK for `arm64-v8a`.
 
-A passing probe proves only that this subset compiles for Android ARM64. It does not prove that the complete generated game code, runtime, SDL3/Vulkan renderer, or APK builds.
+The first GitHub Actions run passed: the NDK configured the `arm64-v8a` target, compiled both the guest CPU probe and `sdk/runtime/cpu/dispatch.cpp`, and verified that the ARM64 object file was produced. A passing probe proves only that this subset compiles for Android ARM64. It does not prove that the complete generated game code, runtime, SDL3/Vulkan renderer, or APK builds.
 
 ## Required next milestones
 
